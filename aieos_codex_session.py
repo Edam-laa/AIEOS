@@ -1,0 +1,155 @@
+"""Codex App Server turns with explicit inputs and no execution environment."""
+import json
+import os
+from functools import lru_cache
+from pathlib import Path
+import subprocess
+import tempfile
+import uuid
+
+from aieos_attachments import cloud_check, fingerprint, snapshot
+from codex_quota import app_server, QuotaProbeError
+
+DISABLED_FEATURES = ('apps', 'plugins', 'hooks', 'multi_agent', 'multi_agent_v2',
+                     'skill_mcp_dependency_install', 'request_permissions_tool')
+
+
+def restricted_flags(*, shell=True):
+    features = DISABLED_FEATURES + (() if shell else ('shell_tool', 'shell_snapshot'))
+    flags = [part for name in features for part in ('-c', f'features.{name}=false')]
+    return flags + ['-c','web_search="disabled"', '-c','project_doc_max_bytes=0',
+                    '-c','shell_environment_policy.ignore_default_excludes=false']
+
+
+def disabled_mcp_flags(root):
+    from aieos_dashboard import capability_inventory
+    servers = capability_inventory(root)['mcp_configured']
+    entries = ','.join(f'{json.dumps(item["name"], ensure_ascii=False)}={{enabled=false}}' for item in servers)
+    return ['-c','mcp_servers={'+entries+'}']
+
+
+def instruction_scope():
+    """Codex always reads the first non-empty global instruction file."""
+    home = Path(os.environ.get('CODEX_HOME') or Path.home()/'.codex').resolve()
+    for name in ('AGENTS.override.md','AGENTS.md'):
+        path = home / name
+        if path.exists():
+            raw = snapshot(path, limit=256 * 1024)
+            if raw.decode('utf-8-sig').strip():
+                cloud_check(raw, name)
+                return {str(path):fingerprint(raw)}
+    return {}
+
+
+def verify_instructions(approved, reported=None):
+    if instruction_scope() != approved:
+        raise ValueError('Les instructions globales Codex ont changé. Soumettez à nouveau la demande.')
+    if reported is not None:
+        allowed = {Path(name).resolve() for name in approved}
+        if not {Path(name).resolve() for name in reported} <= allowed:
+            raise ValueError('Codex a chargé un fichier d’instructions hors du périmètre approuvé.')
+
+
+@lru_cache(maxsize=4)
+def supports_no_environment(executable, _mtime):
+    """Fail closed if an older executable would ignore the environments field."""
+    with tempfile.TemporaryDirectory() as folder:
+        proc = subprocess.run([executable,'app-server','generate-json-schema','--out',folder,'--experimental'],
+                              capture_output=True,timeout=20,check=False)
+        if proc.returncode:
+            return False
+        for name in ('ThreadStartParams.json','TurnStartParams.json'):
+            path = next(Path(folder).rglob(name), None)
+            if not path:
+                return False
+            schema = json.loads(path.read_text(encoding='utf-8'))
+            field = schema.get('properties', {}).get('environments', {})
+            if 'array' not in field.get('type', []) or 'Empty disables environment access' not in field.get('description', ''):
+                return False
+    return True
+
+
+def metadata_guard(config):
+    values = config['config']
+    servers = values.get('mcp_servers') or {}
+    if any(not isinstance(server, dict) or server.get('enabled', True) for server in servers.values()):
+        raise ValueError('Des serveurs MCP restent actifs dans la configuration effective.')
+    features = values.get('features') or {}
+    required = ('apps','plugins','hooks','multi_agent','multi_agent_v2','shell_tool')
+    if any(features.get(name) is not False for name in required) or values.get('web_search') != 'disabled':
+        raise ValueError('La configuration effective ne confirme pas le périmètre sans outils.')
+
+
+def text_session(executable, stage, prompt, model, effort, images, resume, emit, *, instructions=None):
+    """Send approved data as inputs. Scripts and filesystem tools have no environment."""
+    result = {'status':'blocked', 'cloud_execution_attempted':False, 'transport':'app_server'}
+    try:
+        if not supports_no_environment(executable, Path(executable).stat().st_mtime_ns):
+            raise ValueError('Cette version de Codex ne confirme pas la désactivation de l’environnement.')
+        args = [executable,*restricted_flags(shell=False),*disabled_mcp_flags(stage),
+                '-c','model_provider="openai"','app-server']
+        stage = str(Path(stage).resolve())
+        with app_server(args,300,cwd=stage,experimental=True) as (send,response,receive):
+            send({'id':1,'method':'config/read','params':{'cwd':stage,'includeLayers':False}})
+            metadata_guard(response(1))
+            params = {'cwd':stage,'approvalPolicy':'never','sandbox':'read-only','modelProvider':'openai',
+                      'useSearchMcp':False}
+            if model:
+                params['model'] = model
+            if resume:
+                params.update(threadId=str(uuid.UUID(resume)), excludeTurns=True)
+                method = 'thread/resume'
+            else:
+                params.update(environments=[], dynamicTools=[], selectedCapabilityRoots=[], serviceName='aieos')
+                method = 'thread/start'
+            send({'id':2,'method':method,'params':params})
+            info = response(2)
+            policy = info.get('sandbox')
+            sandbox = policy.get('type') if isinstance(policy, dict) else policy
+            if (sandbox not in ('readOnly','read-only') or info.get('approvalPolicy') != 'never'
+                    or info.get('modelProvider') != 'openai'
+                    or not info.get('cwd') or Path(info['cwd']).resolve() != Path(stage)):
+                raise ValueError('Le serveur Codex n’a pas confirmé les réglages de la session.')
+            verify_instructions(instructions or {}, info.get('instructionSources') or [])
+            thread_id = str(uuid.UUID(info['thread']['id']))
+            result.update(thread_id=thread_id, model=info.get('model'))
+            emit('codex_line', json.dumps({'type':'thread.started','thread_id':thread_id}))
+            inputs = [{'type':'text','text':prompt}]
+            inputs.extend({'type':'localImage','path':str(p)} for p in images)
+            turn = {'threadId':thread_id, 'input':inputs, 'cwd':stage,'environments':[],
+                    'approvalPolicy':'never','sandboxPolicy':{'type':'readOnly'}}
+            if effort:
+                turn['effort'] = effort
+            result['cloud_execution_attempted'] = True
+            send({'id':3,'method':'turn/start','params':turn})
+            pending = []
+            response(3, pending.append)
+            emit('Périmètre Codex', {'status':'accepted','reason':'Tour accepté sans environnement d’exécution'})
+            while True:
+                message = pending.pop(0) if pending else receive()
+                name = message.get('method')
+                data = message.get('params') or {}
+                if data.get('threadId') != thread_id:
+                    continue
+                if name == 'item/completed':
+                    item = data['item']
+                    if item['type'] == 'agentMessage':
+                        result['answer'] = item.get('text')
+                    if item['type'] in {'commandExecution','fileChange','mcpToolCall','webSearch',
+                                        'collabAgentToolCall','dynamicToolCall'}:
+                        raise ValueError('Le serveur a signalé un outil inattendu dans le tour sans environnement.')
+                elif name == 'thread/tokenUsage/updated':
+                    last = data['tokenUsage']['last']
+                    keys = {'inputTokens':'input_tokens','outputTokens':'output_tokens',
+                            'cachedInputTokens':'cached_input_tokens','reasoningOutputTokens':'reasoning_output_tokens'}
+                    usage = {target:last[key] for key,target in keys.items() if type(last.get(key)) is int}
+                    if usage and usage != result.get('usage'):
+                        result['usage'] = usage
+                        emit('Tokens observés',{'reason':'Codex',**usage})
+                elif name == 'turn/completed':
+                    if data['turn']['status'] != 'completed' or not result.get('answer'):
+                        raise ValueError('Le tour Codex s’est terminé sans réponse exploitable.')
+                    return dict(result,status='completed_unverified')
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired, QuotaProbeError) as exc:
+        return dict(result,status='needs_review' if result['cloud_execution_attempted'] else 'blocked',
+                    reason=str(exc) if isinstance(exc,(ValueError,QuotaProbeError)) else type(exc).__name__)

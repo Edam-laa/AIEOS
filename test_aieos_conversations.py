@@ -1,0 +1,462 @@
+"""Integration tests for the conversation web server with offline providers."""
+import base64
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+import zipfile
+from contextlib import contextmanager
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from unittest.mock import patch
+
+from aieos_attachments import archive_members, extract
+from aieos_codex import stream_turn
+from aieos_codex_session import DISABLED_FEATURES, text_session
+from aieos_conversations import Conversations
+from aieos_graph import example
+from aieos_web import Handler, Server
+
+
+THREAD = 'ad38c9d2-cf28-43f4-9da6-89606673992e'
+PNG = ('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMB/6FmYCQ'
+       'AAAAASUVORK5CYII=')
+
+
+def attachment(name, raw):
+    return {'name': name, 'data': base64.b64encode(raw).decode()}
+
+
+def archive(entries):
+    target = io.BytesIO()
+    with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED) as writer:
+        for name, text in entries:
+            writer.writestr(name, text)
+    return target.getvalue()
+
+
+class FakeProvider:
+    def __init__(self, calls, gate, model, effort, **_):
+        self.calls = calls
+        self.gate = gate
+        self.model = model
+        self.effort = effort
+
+    def chat(self, messages, tools, **_):
+        self.calls.append(messages[-1])
+        user = messages[-1]['content']
+        if 'Pause volontaire' in user:
+            self.gate.wait(4)
+        answer = 'Réponse locale aux éléments fournis.'
+        if 'Analyser le premier module' in user:
+            answer = 'Résultat dépendance A.'
+        elif 'Croiser les résultats' in user:
+            answer = 'Synthèse B.'
+        elif 'rappelle' in user:
+            answer = 'Contexte reçu.' if 'Projet Tilleul' in user else 'Contexte absent.'
+        return {'done': True, 'done_reason': 'stop', 'prompt_eval_count': 235,
+                'eval_count': 10, 'message': {'content': answer}}
+
+
+class ConversationsTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name).resolve()
+        self.db = self.root / 'conversations.sqlite3'
+        (self.root / 'README.md').write_text('Projet Tilleul\nDeuxième ligne\n', encoding='utf-8')
+        (self.root / 'module.py').write_text('answer = 42\n', encoding='utf-8')
+        self.calls = []
+        self.cloud_calls = []
+        self.quota_remaining = 80
+        self.vision = False
+        self.gate = threading.Event()
+        self.plan_calls = []
+        self.instruction_scope = {}
+
+    def discovery(self, **_):
+        return {
+            'local': [{'model': 'demo-local', 'efforts': ['off','on'], 'completion': True,
+                       'tools': True, 'vision': self.vision, 'context': 8192, 'digest': 'sha1'}],
+            'codex': [{'model': 'demo-codex', 'efforts': ['low','high'], 'default': True,
+                       'vision': True, 'context': 128000}],
+            'errors': [],
+        }
+
+    def codex(self, project, root, filename, prompt, estimate, approve, **options):
+        from aieos_graph import admission
+        self.cloud_calls.append((project, root, filename, prompt, approve, options))
+        before = admission(options['reader'](), estimate, reserve=options['reserve'])
+        options['emit']('Quota avant', before)
+        if before['status'] != 'candidate_only':
+            return {'status': 'blocked', 'cloud_execution_attempted': False, 'admission': before,
+                    'reason': before['reason']}
+        options['emit']('codex_line', json.dumps({'type': 'thread.started', 'thread_id': THREAD}))
+        options['emit']('codex_line', json.dumps({'type': 'item.completed', 'item':
+                        {'type':'command_execution', 'command': 'cat actual.txt', 'exit_code':0}}))
+        options['emit']('codex_line', json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 50}}))
+        return {'status': 'completed_unverified', 'answer': 'Réponse Codex simulée.',
+                'thread_id': THREAD, 'admission': before, 'cloud_execution_attempted': True,
+                'usage': {'input_tokens': 50}}
+
+    def planner(self, goal, metadata, **options):
+        self.plan_calls.append((goal, metadata, options))
+        return {'tasks': [
+            {'id': 'T1', 'engine': 'local', 'goal': 'Analyser le premier module',
+             'acceptance': 'Identifier le résultat', 'files': ['module.py'], 'depends_on': []},
+            {'id': 'T2', 'engine': 'local', 'goal': 'Croiser les résultats',
+             'acceptance': 'Conserver les constats', 'files': ['README.md'], 'depends_on': ['T1']},
+        ]}, {'input_tokens': 200, 'output_tokens': 60}
+
+    @contextmanager
+    def running(self):
+        with (
+            patch('aieos_web.core.load_projects', return_value={'Démo':str(self.root)}),
+            patch('aieos_orchestrator.instruction_scope', side_effect=lambda: dict(self.instruction_scope)),
+            patch('aieos_codex_session.instruction_scope', side_effect=lambda: dict(self.instruction_scope)),
+        ):
+            server = Server(('127.0.0.1', 0), Handler, db=self.db, work_root=self.root,
+                            discovery=self.discovery,
+                            orchestrator_options={'provider': lambda *a, **k: FakeProvider(self.calls, self.gate, *a, **k),
+                                                  'quota': lambda: example(self.quota_remaining),
+                                                  'codex': self.codex, 'planner': self.planner})
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            self.server = server
+            try:
+                yield
+            finally:
+                self.gate.set()
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+    def api(self, path, payload=None, *, headers=None):
+        url = 'http://' + self.server.host + '/api/' + path
+        default = {'X-AIEOS-Token': self.server.token, 'Origin': 'http://' + self.server.host,
+                   'Content-Type': 'application/json'}
+        request = Request(url, data=json.dumps(payload).encode() if payload is not None else None,
+                          headers=headers if headers is not None else default)
+        with urlopen(request, timeout=5) as response:
+            if response.headers.get_content_type() != 'application/json':
+                return response.read()
+            return json.load(response)
+
+    def conversation(self):
+        return self.api('conversation', {'project':'Démo'})['id']
+
+    def turn(self, conversation, prompt, **options):
+        body = {'id': uuid.uuid4().hex, 'conversation': conversation, 'prompt': prompt, **options}
+        return self.api('turn', body)['id']
+
+    def wait_for(self, conversation, status):
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            rows = self.api('conversation?id=' + conversation)['turns']
+            if rows[-1]['status'] == status:
+                return rows[-1]
+            if rows[-1]['status'] in ('completed', 'needs_review', 'interrupted') and rows[-1]['status'] != status:
+                self.fail(rows[-1])
+            time.sleep(.04)
+        self.fail(rows)
+
+    def test_deterministic_original_and_restart(self):
+        with self.running():
+            conv = self.conversation()
+            text = '  Lis la première ligne de README.md.  '
+            turn = self.turn(conv, text)
+            row = self.wait_for(conv, 'completed')
+            self.assertEqual(row['request']['prompt'], text)
+            self.assertEqual(row['request']['route']['engine'], 'python')
+            self.assertEqual(row['result']['answer'], 'Projet Tilleul')
+            self.assertFalse(self.calls)
+            self.assertIn('Lecture', [e['kind'] for e in self.api('events?turn=' + turn)])
+        self.gate.clear()
+        with self.running():
+            previous = self.api('conversation?id=' + conv)['turns'][-1]
+            self.assertEqual(previous['id'], turn)
+            self.turn(conv, 'rappelle le résultat précédent')
+            self.assertEqual(self.wait_for(conv, 'completed')['result']['answer'], 'Contexte reçu.')
+            self.assertTrue((self.root / 'aieos_graph.sqlite3').is_file())
+
+    def test_local_usage_and_in_flight_events(self):
+        with self.running():
+            conv = self.conversation()
+            turn = self.turn(conv, 'Pause volontaire')
+            end = time.monotonic() + 4
+            while not self.calls and time.monotonic() < end:
+                time.sleep(.02)
+            self.assertTrue(self.calls)
+            self.assertEqual(self.wait_for(conv, 'running')['status'], 'running')
+            events = self.api('events?turn=' + turn)
+            self.assertIn('Moteur', [e['kind'] for e in events])
+            self.assertNotIn('Tokens observés', [e['kind'] for e in events])
+            self.gate.set()
+            self.wait_for(conv, 'completed')
+            later = self.api(f"events?turn={turn}&after={events[-1]['id']}")
+            self.assertTrue(any(e['kind'] == 'Tokens observés' and e['data']['input_tokens'] == 235 for e in later))
+
+    def test_attachment_records_and_deduplicates_submission(self):
+        with self.running():
+            conv = self.conversation()
+            item = attachment('ventes.csv', b'a,b\n1,2\n3,"two\nlines"\n')
+            body = {'id':uuid.uuid4().hex, 'conversation':conv, 'prompt':'Compte les lignes',
+                    'attachments':[item]}
+            turn = self.api('turn', body)['id']
+            self.assertEqual(self.api('turn', body)['id'], turn)
+            row = self.wait_for(conv, 'completed')
+            self.assertIn('2 lignes de données', row['result']['answer'])
+            self.assertEqual(self.api('attachment?id=' + row['attachments'][0]['id']), base64.b64decode(item['data']))
+            self.assertEqual(len(self.api('conversation?id=' + conv)['turns']), 1)
+            with self.assertRaises(HTTPError):
+                self.api('turn', {**body, 'prompt':'Un autre contenu'})
+            with self.assertRaises(HTTPError):
+                self.api('attachment?id=' + row['attachments'][0]['id'], headers={})
+
+    def test_vision_checked_before_inference(self):
+        with self.running():
+            conv = self.conversation()
+            photo = {'name':'capture.png', 'data':PNG}
+            self.turn(conv, 'Décris cette image', attachments=[photo])
+            row = self.wait_for(conv, 'needs_review')
+            self.assertIn('compatible avec les images', row['result']['reason'])
+            self.assertEqual(self.calls, [])
+            self.vision = True
+            self.api('models?provider=local&refresh=1')
+            self.turn(conv, 'Décris cette image', attachments=[photo])
+            self.wait_for(conv, 'completed')
+            self.assertEqual(self.calls[-1]['images'], [PNG])
+
+    def test_long_prompt_and_attachment_cache(self):
+        with self.running():
+            conv = self.conversation()
+            original = 'Réponds en français.\n' + (('Élément à analyser, garder les références.\n') * 320) + 'FIN EXACTE'
+            turn = self.turn(conv, original)
+            row = self.wait_for(conv, 'completed')
+            self.assertGreater(len(original), 12000)
+            self.assertEqual(row['request']['prompt'], original)
+            self.assertTrue(any('FIN EXACTE' in call['content'] for call in self.calls))
+            self.assertIn('Compression', [e['kind'] for e in self.api('events?turn=' + turn)])
+            item = attachment('document.txt', b'Registre de notes. ' * 300)
+            self.turn(conv, 'Résume ce document', attachments=[item])
+            self.wait_for(conv, 'completed')
+            turn = self.turn(conv, 'Résume ce document', attachments=[item])
+            self.wait_for(conv, 'completed')
+            self.assertTrue(any('analyse réutilisée' in e['detail'] for e in self.api('events?turn=' + turn)))
+
+    def test_local_plan_passes_real_dependency_output(self):
+        with self.running():
+            conv = self.conversation()
+            turn = self.turn(conv, 'Audit de l’architecture et vérification des dépendances',
+                             files=['README.md','module.py'])
+            row = self.wait_for(conv, 'completed')
+            self.assertEqual(row['result']['answer'], 'Synthèse B.')
+            self.assertEqual(row['result']['tasks'][1]['depends_on'], ['T1'])
+            self.assertTrue(any('Résultat dépendance A.' in message['content'] for message in self.calls))
+            events = self.api('events?turn=' + turn)
+            self.assertIn('Planification', [e['kind'] for e in events])
+            saved = self.api('report?kind=plan&id=' + turn)['report']
+            self.assertEqual(saved['tasks'][-1]['status'], 'local_answered')
+
+    def test_cloud_approval_quota_restart_and_resume(self):
+        self.quota_remaining = 20
+        with self.running():
+            conv = self.conversation()
+            turn = self.turn(conv, 'Analyse ce document', mode='codex', files=['README.md'], estimate=5, reserve=20)
+            self.wait_for(conv, 'approval_required')
+            self.assertFalse(self.cloud_calls)
+            self.api('authorize', {'id':turn,'approved':True})
+            row = self.wait_for(conv, 'waiting_quota')
+            self.assertFalse(row['result']['cloud_execution_attempted'])
+            self.assertEqual(row['result']['quota']['reserve_percent'], 20)
+        with self.running():
+            self.assertEqual(self.wait_for(conv, 'waiting_quota')['id'], turn)
+            self.assertEqual(len(self.cloud_calls), 1)
+            self.quota_remaining = 80
+            self.api('authorize', {'id':turn,'approved':True})
+            row = self.wait_for(conv, 'completed')
+            self.assertEqual(row['thread_id'], THREAD)
+            self.assertEqual(self.cloud_calls[-1][1].parent, self.root / 'mission_receipts')
+            self.assertEqual(row['result']['usage'], {'input_tokens':50})
+            self.assertTrue(any(event['kind'] == 'Session Codex' for event in self.api('events?turn=' + turn)))
+            continuation = self.turn(conv, 'Poursuis l’analyse', mode='codex', estimate=3, resume_from=turn)
+            self.wait_for(conv, 'approval_required')
+            self.api('authorize', {'id':continuation,'approved':True})
+            self.wait_for(conv, 'completed')
+            self.assertEqual(self.cloud_calls[-1][-1]['resume'], THREAD)
+            self.assertEqual(self.cloud_calls[-1][1], self.cloud_calls[-2][1])
+
+    def test_cloud_rejects_changes_and_secrets(self):
+        with self.running():
+            conv = self.conversation()
+            turn = self.turn(conv, 'Analyse ce fichier', mode='codex', files=['README.md'], estimate=5)
+            (self.root/'README.md').write_text('Modifié', encoding='utf-8')
+            self.api('authorize', {'id':turn,'approved':True})
+            self.assertIn('ont changé', self.wait_for(conv, 'needs_review')['result']['reason'])
+            with self.assertRaises(HTTPError):
+                self.turn(conv, 'api_key="sk-proj-' + 'x' * 30 + '"', mode='codex', estimate=5)
+            self.assertFalse(self.cloud_calls)
+
+    def test_changed_global_instructions_require_a_new_approval(self):
+        with self.running():
+            conv = self.conversation()
+            self.instruction_scope['AGENTS.md'] = 'original'
+            turn = self.turn(conv, 'Fais une analyse', mode='codex', estimate=5)
+            row = self.wait_for(conv, 'approval_required')
+            self.assertEqual(row['request']['codex_instructions'], {'AGENTS.md':'original'})
+            self.instruction_scope['AGENTS.md'] = 'changed'
+            self.api('authorize', {'id':turn,'approved':True})
+            self.assertIn('instructions globales Codex ont changé', self.wait_for(conv, 'needs_review')['result']['reason'])
+            self.assertEqual(self.cloud_calls, [])
+
+    def test_interrupted_cloud_work_is_not_replayed(self):
+        store = Conversations(self.db)
+        conv = store.create('Démo', self.root)
+        ident = uuid.uuid4().hex
+        req = dict(prompt='Analyse', route=dict(engine='codex', reason='Test'), tokens=3)
+        store.submit(conv, ident, req, [])
+        store.authorize(ident)
+        self.assertEqual(store.claim()['id'], ident)
+        with self.running():
+            self.assertEqual(self.wait_for(conv, 'interrupted')['id'], ident)
+            self.assertEqual(self.cloud_calls, [])
+
+    def test_coding_turn_runs_independent_tests_and_preserves_original(self):
+        import aieos_coding
+        original = self.root / 'module.py'
+        (self.root/'test_module.py').write_text(
+            'import unittest\nfrom module import answer\n\nclass Suite(unittest.TestCase):\n'
+            '    def test_answer(self):\n        self.assertEqual(answer, 43)\n',encoding='utf-8')
+
+        def simulate_cli(args, **options):
+            if 'login' in args:
+                return subprocess.CompletedProcess(args,0,'Logged in using ChatGPT','')
+            if 'sandbox' in args:
+                child = args[args.index('--') + 1:]
+                if '-c' in child:
+                    return subprocess.CompletedProcess(args,0,'AIEOS_SCOPE_OK','')
+                return subprocess.run(child, **options)
+            stage = Path(options['cwd'])
+            (stage/'module.py').write_text('answer = 43\n',encoding='utf-8')
+            events = [{'type':'thread.started','thread_id':THREAD},
+                      {'type':'item.completed','item':{'type':'agent_message','text':'Constante corrigée.'}},
+                      {'type':'turn.completed','usage':{'input_tokens':9}}]
+            return subprocess.CompletedProcess(args,0,'\n'.join(map(json.dumps, events)),'')
+
+        def coding(*args,**options):
+            return aieos_coding.run(*args,**options,runner=simulate_cli,finder=lambda _: 'fake',
+                                    mode_reader=lambda: 'elevated')
+
+        with self.running(), patch.dict('os.environ',{'OPENAI_API_KEY':'','CODEX_API_KEY':''}):
+            self.server.orchestrator.coding = coding
+            conv = self.conversation()
+            turn = self.turn(conv, 'Corrige la constante', files=['module.py'], tests=['test_module.py'], estimate=5)
+            self.wait_for(conv, 'approval_required')
+            self.api('authorize', {'id':turn,'approved':True})
+            result = self.wait_for(conv, 'completed')['result']
+            self.assertEqual(result['executor_status'], 'candidate_tests_passed')
+            self.assertEqual(original.read_text(encoding='utf-8'), 'answer = 42\n')
+            self.assertTrue(result['diff_available'])
+            self.assertIn('+answer = 43', self.api('diff?id=' + result['receipt']['id'])['diff'])
+            self.assertIn('Tests indépendants', [e['kind'] for e in self.api('events?turn=' + turn)])
+
+
+class DocumentTest(unittest.TestCase):
+    def test_qwen_analysis_markup_stays_out_of_the_answer(self):
+        from aieos_local_agent import assistant_text
+        self.assertEqual(assistant_text('qwen3:4b',{'content':'Note du modèle\n</think>\n\nRéponse'}), 'Réponse')
+        self.assertEqual(assistant_text('nemotron-3-nano:4b',{'content':'<think>Note</think>Réponse'}), 'Réponse')
+        example = '```xml\n<think>example\n</think>\n```'
+        self.assertEqual(assistant_text('qwen3:4b', {'content':example}),example)
+
+    def test_zip_does_not_extract_and_rejects_traversal(self):
+        raw = archive([('folder/report.txt','rapport'),('sample.bin','données')])
+        result = extract('source.zip', raw)
+        self.assertIn('rapport', result)
+        self.assertIn('contenu non analysé', result)
+        for name in ('../outside.txt','C:/other.txt','/absolute.txt','report.txt:stream'):
+            with self.subTest(name=name), zipfile.ZipFile(io.BytesIO(archive([(name,'x')]))) as z:
+                with self.assertRaises(ValueError):
+                    archive_members(z)
+        data = archive([('a/b.txt','x')]).replace(b'a/b.txt', b'a\\b.txt')
+        with zipfile.ZipFile(io.BytesIO(data)) as z, self.assertRaises(ValueError):
+            archive_members(z)
+
+    def test_spreadsheet_and_word_read_real_xml(self):
+        workbook = archive([
+            ('xl/workbook.xml', '<workbook xmlns:r="urn:r"><sheets><sheet name="Valeurs" r:id="r1"/></sheets></workbook>'),
+            ('xl/_rels/workbook.xml.rels','<Relationships><Relationship Id="r1" Type="urn:/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'),
+            ('xl/worksheets/sheet1.xml','<worksheet><row><c r="A1" t="inlineStr"><is><t>Produit</t></is></c>'
+             '<c r="B1"><f>21*2</f><v>42</v></c></row></worksheet>'),
+        ])
+        self.assertIn('A1=Produit\tB1=42 [formule 21*2]', extract('test.xlsx', workbook))
+        document = archive([('word/document.xml', '<document><body><p><r><t>Un document</t></r></p></body></document>')])
+        self.assertEqual(extract('test.docx', document), 'Un document')
+
+    def test_codex_stdout_is_forwarded_while_process_is_running(self):
+        observations = []
+        payload = 'original ' * 5000
+        program = ("import sys,time; data=sys.stdin.read(); print(len(data),flush=True); "
+                   "time.sleep(.8); print('end',flush=True)")
+        with tempfile.TemporaryDirectory() as folder:
+            start = time.monotonic()
+            process = stream_turn([sys.executable, '-c', program, '-'], payload, folder, 6, subprocess.run,
+                                  lambda kind, line: observations.append((kind, line.strip(), time.monotonic() - start)))
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual([entry[:2] for entry in observations],
+                         [('codex_line', str(len(payload))), ('codex_line', 'end')])
+        self.assertGreater(observations[1][2] - observations[0][2], .55)
+
+    def test_app_server_passes_no_environment_and_uses_actual_token_counts(self):
+        sent, events = [], []
+        config = dict(mcp_servers={}, web_search='disabled',
+                      features={k:False for k in (*DISABLED_FEATURES,'shell_tool')})
+        with tempfile.TemporaryDirectory() as folder:
+            root = str(Path(folder).resolve())
+            notifications = iter([
+                {'method':'item/completed','params':{'threadId':THREAD,'item':{'type':'agentMessage','text':'OK'}}},
+                {'method':'thread/tokenUsage/updated','params':{'threadId':THREAD,'tokenUsage':{'last':{'inputTokens':7}}}},
+                {'method':'turn/completed','params':{'threadId':THREAD,'turn':{'status':'completed'}}},
+            ])
+
+            def response(ident, notify=None):
+                if ident == 1:
+                    return {'config':config}
+                if ident == 2:
+                    return dict(cwd=root, thread={'id':THREAD}, sandbox={'type':'readOnly'},
+                                approvalPolicy='never', modelProvider='openai',instructionSources=[])
+                return {'turn':{'status':'inProgress'}}
+
+            @contextmanager
+            def simulated(*args, **options):
+                yield sent.append, response, lambda: next(notifications)
+
+            with (
+                patch('aieos_codex_session.supports_no_environment',return_value=True),
+                patch('aieos_codex_session.app_server',simulated),
+                patch('aieos_codex_session.instruction_scope',return_value={}),
+                patch('aieos_dashboard.capability_inventory',return_value={'mcp_configured':[]}),
+            ):
+                result = text_session(sys.executable,root,'Données approuvées','demo','low',[],None,
+                                      lambda *parts: events.append(parts))
+                self.assertEqual([r['method'] for r in sent], ['config/read','thread/start','turn/start'])
+                self.assertEqual(sent[-1]['params']['environments'], [])
+                self.assertEqual(sent[-1]['params']['input'][0]['text'], 'Données approuvées')
+                self.assertEqual(result['usage']['input_tokens'], 7)
+                self.assertEqual(result['answer'], 'OK')
+                sent.clear()
+                config['mcp_servers'] = {'unexpected': {'enabled':True}}
+                refusal = text_session(sys.executable,root,'Données approuvées','demo','low',[],None,
+                                       lambda *parts: None)
+                self.assertFalse(refusal['cloud_execution_attempted'])
+                self.assertEqual([r['method'] for r in sent], ['config/read'])
+
+
+if __name__ == '__main__':
+    unittest.main()

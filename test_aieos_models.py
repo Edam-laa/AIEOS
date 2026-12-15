@@ -1,0 +1,117 @@
+"""Offline simulations for the web model selector and receipt timeline."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import aieos_codex
+import aieos_coding
+import aieos_mission
+import aieos_models as models
+import aieos_web
+from aieos_graph import example
+from aieos_timeline import timeline
+from codex_quota import read_models
+
+
+class ModelTests(unittest.TestCase):
+    def setUp(self):
+        self.catalog = {
+            'local': [dict(model='demo:4b', tools=True, efforts=['off','on'], size=10)],
+            'codex': [dict(model='demo-cloud', default=True, efforts=['low','high'], preferred='low')]}
+        self.body = dict(project='AIEOS', prompt='Audit du code', files=['README.md'], estimate=5)
+
+    def test_pagination(self):
+        server = """import sys,json
+for line in sys.stdin:
+    m=json.loads(line)
+    if m['method']=='initialized': continue
+    if m['method']=='initialize': result={}
+    else:
+        assert m['method']=='model/list'
+        page=m['params'].get('cursor')
+        result={'data':[{'model':page or 'one'}], 'nextCursor':None if page else 'two'}
+    print(json.dumps({'id':m['id'],'result':result}),flush=True)
+"""
+        self.assertEqual(read_models([sys.executable,'-B','-c',server]), [{'model':'one'},{'model':'two'}])
+
+    def test_discovery(self):
+        with patch.object(models,'ollama',side_effect=[
+                {'models':[{'name':'demo:4b'},{'name':'remote'}]},
+                {'capabilities':['tools','thinking']},{'remote_host':'remote'}]), \
+             patch.object(models,'read_models',return_value=[
+                {'id':'hidden','hidden':True},
+                {'model':'demo-cloud','supportedReasoningEfforts':[{'reasoningEffort':'high'}]}]):
+            catalog = models.discover()
+        self.assertEqual([m['model'] for m in catalog['local']], ['demo:4b'])
+        self.assertEqual(catalog['local'][0]['efforts'], ['off','on'])
+        self.assertEqual([m['efforts'] for m in catalog['codex']], [['high']])
+
+    def test_quota_and_approval(self):
+        with patch.object(models,'read_quota',side_effect=[example(80),example(11),RuntimeError()]):
+            choice = models.recommend(self.body,self.catalog)
+            self.assertEqual((choice['mode'],choice['effort']), ('codex','high'))
+            with self.assertRaises(ValueError):
+                aieos_web.command(dict(self.body,**choice),self.catalog)
+            for _ in range(2):
+                self.assertEqual(models.recommend(self.body,self.catalog)['mode'],'local')
+
+    def test_web_options(self):
+        body = dict(self.body, mode='local',model='demo:4b',effort='off')
+        args = aieos_web.command(body,self.catalog)
+        self.assertEqual(args[-6:],['--engine','local','--model','demo:4b','--effort','off'])
+        for bad in [dict(effort='high'),dict(model='unknown')]:
+            with self.assertRaises(ValueError):
+                aieos_web.command({**body,**bad},self.catalog)
+
+    def test_local_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(models,'ollama',return_value={'capabilities':['tools','thinking']}), \
+             patch('aieos_local_agent.request',return_value={'done':True,'message':{'content':'ok'}}) as chat:
+            root = Path(tmp)
+            report,_ = aieos_mission.run('P',root,[],'Bonjour',engine='local',selected_model='demo:4b',
+                effort='on',reports=root/'reports',db=root/'test.sqlite3')
+            self.assertEqual(report['status'],'local_answered',report)
+            self.assertTrue((root/'test.sqlite3').exists())
+            payload = chat.call_args.args[1]
+            self.assertEqual(payload['model'],'demo:4b')
+            self.assertIs(payload['think'],True)
+
+    def test_codex_executors(self):
+        calls = []
+        def fake(args, **kwargs):
+            if 'login' in args:
+                return subprocess.CompletedProcess(args,0,'Logged in using ChatGPT','')
+            if 'cmd.exe' in args:
+                return subprocess.CompletedProcess(args,0,'ABC','')
+            if 'sandbox' in args:
+                return subprocess.CompletedProcess(args,0,'ABC','Ran 1 test in 0.01s\n\nOK\n')
+            calls.append(args)
+            return subprocess.CompletedProcess(args,0,'{"type":"turn.completed"}\n','')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{},clear=True), \
+             patch.object(aieos_codex,'native_mode',return_value='unelevated'), \
+             patch.object(aieos_coding,'ROOT',Path(tmp)):
+            root = Path(tmp)
+            (root/'main.py').write_text('ABC\n')
+            (root/'test_main.py').write_text('import unittest\n')
+            opts = dict(runner=fake,finder=lambda _: 'fake',model='demo-cloud',effort='high')
+            aieos_codex.run_mission('P',root,'main.py','Read',5,True,reader=lambda:example(80),**opts)
+            aieos_coding.run('P',root,['main.py'],['test_main.py'],[],'Edit',5,True,
+                admit=lambda _: {'status':'candidate_only'},mode_reader=lambda:'unelevated',**opts)
+        self.assertEqual(len(calls),2)
+        for args, sandbox in zip(calls,['read-only','workspace-write']):
+            self.assertEqual(args[args.index('--sandbox')+1],sandbox)
+            self.assertEqual(args[args.index('--model')+1],'demo-cloud')
+            self.assertIn('model_reasoning_effort="high"',args)
+
+    def test_observed_only(self):
+        raw = json.dumps({'type':'item.completed','item':{'type':'command_execution',
+            'command':'cat actual.py','exit_code':0,'aggregated_output':'private'}})
+        rows = timeline({'files':['allowed.py'],'codex':aieos_coding.trace(raw,0)})
+        self.assertIn(('Lecture','actual.py'),rows)
+        self.assertNotIn('allowed.py',str(rows))
+        self.assertNotIn('private',str(rows))

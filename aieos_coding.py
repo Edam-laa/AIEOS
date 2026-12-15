@@ -1,0 +1,336 @@
+"""AIEOS staged Python coding executor. One explicitly approved Codex turn.
+Originals are never copied back automatically. Private workspaces and receipts.
+"""
+import argparse
+import difflib
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from unittest.mock import Mock, patch
+from datetime import datetime, timezone
+
+ROOT = Path(__file__).resolve().parent
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+def save(path, obj):
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=True, allow_nan=False), encoding='utf-8')
+    os.replace(tmp, path)
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def allowed_name(name):
+    return (isinstance(name, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,79}\.py', name)
+            and not re.search(r'secret|credential|password|token|private_key|auth', name, re.I))
+
+def source_files(root, edits, tests, includes):
+    names = edits + tests + includes
+    if not edits or not tests or len(names) > 20 or len(set(n.lower() for n in names)) != len(names):
+        raise ValueError('Require distinct edit/test/include files, maximum 20')
+    if any(not allowed_name(n) for n in names) or any(not n.startswith('test_') for n in tests):
+        raise ValueError('Root-level .py files only; tests named test_*.py; no secret-like names')
+    data = {}
+    for name in names:
+        p = root / name
+        if p.is_symlink() or p.resolve(strict=True) != p or not p.is_file():
+            raise ValueError('Not a regular root-level file: '+name)
+        if p.stat().st_size > 100_000:
+            raise ValueError('File too large: '+name)
+        raw = p.read_bytes()
+        raw.decode('utf-8-sig')
+        data[name] = raw
+    return data
+
+def inspect(stage, original, edits):
+    names = set(original)
+    actual = {p.name for p in stage.iterdir()}
+    if actual != names:
+        raise ValueError('Unexpected or missing workspace files: '+str(sorted(actual ^ names)))
+    result = {}
+    for name in names:
+        p = stage/name
+        if p.is_symlink() or p.resolve(strict=True) != p or not p.is_file() or p.stat().st_size > 100_000:
+            raise ValueError('Invalid staged file: '+name)
+        raw = p.read_bytes()
+        raw.decode('utf-8-sig')
+        if name not in edits and raw != original[name]:
+            raise ValueError('Protected file changed: '+name)
+        if raw != original[name]:
+            compile(raw, name, 'exec')
+            result[name] = raw
+    return result
+
+def diff_text(original, changed):
+    return ''.join(''.join(difflib.unified_diff(original[n].decode('utf-8-sig').splitlines(keepends=True),
+        raw.decode('utf-8-sig').splitlines(keepends=True), fromfile='a/'+n, tofile='b/'+n))
+        for n, raw in sorted(changed.items()))
+
+def trace(raw, rc):
+    from aieos_timeline import observed
+    r = {'events':observed(raw), 'returncode':rc, 'turn_completed':False, 'error_event':False, 'answer':None,
+         'usage':None, 'thread_id':None, 'commands':[]}
+    for line in raw.splitlines():
+        try: e = json.loads(line)
+        except ValueError: continue
+        if not isinstance(e, dict): continue
+        kind = e.get('type')
+        if kind == 'thread.started': r['thread_id'] = e.get('thread_id')
+        if kind == 'turn.completed': r.update(turn_completed=True, usage=e.get('usage'))
+        if kind in ('turn.failed', 'error'): r['error_event'] = True
+        item = e.get('item')
+        if kind == 'item.completed' and isinstance(item, dict):
+            if item.get('type') == 'agent_message': r['answer'] = item.get('text')
+            if item.get('type') == 'command_execution':
+                r['commands'].append({'command':item.get('command'), 'exit_code':item.get('exit_code')})
+            if item.get('type') in ('mcp_tool_call','web_search','collab_tool_call'):
+                r['error_event'] = True
+    return r
+
+def invoke(args, cwd, timeout, runner):
+    return runner(args, cwd=str(cwd), stdin=subprocess.DEVNULL, capture_output=True,
+                  text=True, encoding='utf-8', errors='replace', timeout=timeout,
+                  env={**os.environ, 'PYTHONDONTWRITEBYTECODE':'1'})
+
+def sandbox_args(exe, mode, command):
+    return [exe,'-c','windows.sandbox='+json.dumps(mode),'-c','sandbox_mode="workspace-write"',
+            '-c','sandbox_workspace_write.network_access=false','sandbox','--'] + command
+
+def test_run(exe, mode, stage, tests, runner, flags=None):
+    tests_cmd = [sys.executable,'-B','-m','unittest','-v']+[Path(t).stem for t in tests]
+    args = ([exe,*flags,'sandbox','--permission-profile','aieos_mission','--include-managed-config','--',*tests_cmd]
+            if flags else sandbox_args(exe, mode, tests_cmd))
+    p = invoke(args, stage, 90, runner)
+    output = (p.stdout or '')+'\n'+(p.stderr or '')
+    counts = re.findall(r'^Ran (\d+) tests? in ', output, re.M)
+    count = int(counts[-1]) if counts else 0
+    passed = p.returncode == 0 and count > 0 and bool(re.search(r'^OK\s*$',output,re.M))
+    infra_error = bool(re.search(r'Failed to import test module|PermissionError|PermissionDenied|'
+                                 r'Access is denied|Access denied|Acc.s refus|WinError 5|'
+                                 r'ModuleNotFoundError|ImportError', output, re.I))
+    return {'passed':passed, 'test_count':count, 'returncode':p.returncode,
+            'infrastructure_error':infra_error,'output':output[-12000:]}
+
+def live_admit(estimate):
+    from aieos_graph import admission
+    from codex_quota import read_quota
+    return admission(read_quota(), estimate)
+
+def live_mode():
+    from aieos_codex import read_windows_mode
+    if os.name != 'nt': raise ValueError('This release requires Windows native Codex sandbox')
+    return read_windows_mode()
+
+def run(project, root, edits, tests, includes, prompt, estimate, approved=False, *,
+        runner=subprocess.run, finder=shutil.which, admit=live_admit, mode_reader=live_mode, model=None, effort=None,
+        emit=None, jobs=None, expected_sources=None, images=(), scoped=False, approved_instructions=None):
+    root = Path(root).resolve(strict=True)
+    if not project.strip() or not prompt.strip():
+        raise ValueError('Project and prompt required')
+    if type(estimate) not in (float,int) or not math.isfinite(estimate) or not 0<estimate<=100:
+        raise ValueError('Positive manual quota estimate <=100 required')
+    original = source_files(root, edits, tests, includes)
+    if expected_sources is not None and {n: digest(b) for n, b in original.items()} != expected_sources:
+        raise ValueError('Les fichiers source ont changé depuis la préparation de la demande.')
+    if not approved:
+        return {'status':'approval_required','cloud_execution_attempted':False,'files':list(original)},None
+    if any(os.environ.get(k) for k in ('OPENAI_API_KEY','CODEX_API_KEY')):
+        return {'status':'blocked','reason':'API key environment present','cloud_execution_attempted':False},None
+    exe = finder('codex.exe') or (finder('codex') if not scoped else None)
+    if not exe: raise ValueError('Codex not found')
+    mode = mode_reader()
+    if mode not in ('unelevated','elevated','mxc'): raise ValueError('Invalid Windows sandbox selector')
+    login = invoke([exe,'login','status'],root,20,runner)
+    if login.returncode != 0 or 'logged in using chatgpt' not in ((login.stdout or '')+' '+(login.stderr or '')).lower():
+        return {'status':'blocked','reason':'ChatGPT login not confirmed','cloud_execution_attempted':False},None
+    # Workspace and receipts under AIEOS, not Windows TEMP (previous access failure).
+    base = jobs if jobs is not None else ROOT/'coding_jobs'
+    base.mkdir(exist_ok=True)
+    job = base/uuid.uuid4().hex
+    job.mkdir()
+    stage = job/'workspace'; stage.mkdir()
+    for name,raw in original.items(): (stage/name).write_bytes(raw)
+    path = job/'receipt.json'
+    report = {'project':project,'job_id':job.name,'root':str(root),'workspace':str(stage),
+              'prompt':prompt,'editable':edits,'tests':tests,'includes':includes,
+              'source_sha256':{n:digest(b) for n,b in original.items()},
+              'created_utc':now(),'status':'preflight','cloud_execution_attempted':False,
+              'estimate_percent':estimate,'windows_sandbox':mode}
+    save(path,report)
+    try:
+        from aieos_codex import scoped_preflight, scoped_windows_flags
+        flags = scoped_windows_flags(mode,stage,write=True) if scoped else None
+        if flags:
+            check = scoped_preflight(exe,stage,edits[0],runner,flags)
+            report['preflight'] = check
+            if emit:
+                emit('Sandbox Windows', check)
+            if check['status'] != 'passed':
+                report.update(status='blocked', reason=check['reason'])
+                return report,path
+        # Confirm independent tests can start, with same Python interpreter and sandbox.
+        # A red baseline is allowed (a feature may not exist yet), but discovery must work.
+        baseline = test_run(exe,mode,stage,tests,runner,flags)
+        report['baseline']=baseline
+        if emit:
+            emit('Tests initiaux', {k: baseline[k] for k in ('passed','test_count','returncode','infrastructure_error')})
+        if baseline['test_count']<1 or baseline['infrastructure_error']:
+            report.update(status='blocked',reason='Independent baseline could not run; no inference launched')
+            return report,path
+        inspect(stage,original,[])  # tests must not mutate any files
+        report['admission']=admit(estimate)
+        if emit:
+            emit('Quota avant', report['admission'])
+        if report['admission'].get('status')!='candidate_only':
+            report.update(status='blocked',reason='Quota admission denied')
+            return report,path
+        task = ('Edit only these workspace files: '+', '.join(edits)+'. Read-only test and support files: '+', '.join(tests+includes)+'. '
+                'Do not alter tests, create extra files, access parent directories, use network/MCP/subagents, install dependencies, commit, push or deploy. '
+                'Make the smallest sufficient change. Independent tests will run afterward. Do not run tests yourself. '
+                'If blocked, report and stop. Task: '+prompt)
+        args = [exe,'-a','never','exec','--json','--ignore-user-config','--skip-git-repo-check']
+        args += flags if flags else ['--sandbox','workspace-write','-c','windows.sandbox='+json.dumps(mode),
+                                     '-c','sandbox_workspace_write.network_access=false']
+        from aieos_codex_session import disabled_mcp_flags, restricted_flags, verify_instructions
+        args += restricted_flags()
+        if scoped:
+            verify_instructions(approved_instructions or {})
+            args += disabled_mcp_flags(stage)
+        from aieos_models import codex_flags
+        from aieos_codex import stream_turn
+        image_flags = [part for path in images for part in ('--image', str(path))]
+        args += codex_flags(model, effort) + image_flags + ['-']
+        report.update(model=model, effort=effort)
+        report.update(status='running',cloud_execution_attempted=True); save(path,report)
+        p=stream_turn(args,task,stage,300,runner,emit)
+        report['codex']=trace(p.stdout or '',p.returncode)
+        if p.stderr: report['codex_stderr']=p.stderr[-1500:]
+        tr=report['codex']
+        if tr['returncode']!=0 or not tr['turn_completed'] or tr['error_event']:
+            report.update(status='needs_review',reason='Codex turn unsuccessful; no automatic retry')
+            return report,path
+        changed=inspect(stage,original,edits)
+        if not changed:
+            report.update(status='needs_review',reason='No source change')
+            return report,path
+        (job/'changes.diff').write_text(diff_text(original,changed),encoding='utf-8')
+        report['changed_files']=list(sorted(changed))
+        if emit:
+            emit('Candidat modifié', {'files': report['changed_files']})
+        report['candidate_sha256']={n:digest(b) for n,b in changed.items()}
+        report['tests_after']=test_run(exe,mode,stage,tests,runner,flags)
+        if emit:
+            emit('Tests indépendants', {k: report['tests_after'][k] for k in ('passed','test_count','returncode')})
+        if inspect(stage,original,edits)!=changed:
+            raise ValueError('Files changed during independent tests')
+        report['status']='candidate_tests_passed' if (report['tests_after']['passed'] and not report['tests_after']['infrastructure_error'] and report['tests_after']['test_count']==baseline['test_count']) else 'needs_review'
+    except (OSError,ValueError,ImportError,subprocess.TimeoutExpired,SyntaxError) as exc:
+        report.update(status='needs_review',error_type=type(exc).__name__,error=str(exc)[:1000])
+    finally:
+        try:
+            report['originals_unchanged']=all((root/n).is_file() and not (root/n).is_symlink() and (root/n).read_bytes()==raw for n,raw in original.items())
+        except OSError:
+            report['originals_unchanged']=False
+        if not report['originals_unchanged']: report['status']='needs_review'
+        if report['cloud_execution_attempted']:
+            try: report['quota_after']=admit(estimate)
+            except Exception: report['quota_after']={'status':'unavailable'}
+            if emit:
+                emit('Quota après', report['quota_after'])
+        report['finished_utc']=now(); save(path,report)
+    return report,path
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        t=tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.root=Path(t.name).resolve()
+        (self.root/'main.py').write_text('x=1\n'); (self.root/'test_main.py').write_text('import unittest\n')
+        self.calls=[]
+    def fake(self,args,**kw):
+        self.calls.append(args); cwd=Path(kw['cwd'])
+        if 'login' in args: return subprocess.CompletedProcess(args,0,'Logged in using ChatGPT','')
+        if 'sandbox' in args:
+            return subprocess.CompletedProcess(args,0,'','Ran 1 test in 0.01s\n\nOK\n')
+        (cwd/'main.py').write_text('x=2\n')
+        return subprocess.CompletedProcess(args,0,'{"type":"turn.completed"}\n','')
+    def go(self,approved=True,runner=None,admit=None):
+        with patch(__name__+'.ROOT',self.root),patch.dict(os.environ,{},clear=True):
+            return run('P',self.root,['main.py'],['test_main.py'],[],'change x',5,approved,
+                       runner=runner or self.fake,finder=lambda _: 'codex',
+                       admit=admit or (lambda _: {'status':'candidate_only'}),mode_reader=lambda:'unelevated')
+    def test_approval(self):
+        self.assertEqual(self.go(False)[0]['status'],'approval_required'); self.assertFalse(self.calls)
+    def test_success(self):
+        r,p=self.go(); self.assertEqual(r['status'],'candidate_tests_passed'); self.assertTrue(r['originals_unchanged']); self.assertEqual((self.root/'main.py').read_text(),'x=1\n'); self.assertTrue((p.parent/'changes.diff').is_file()); self.assertEqual(json.loads(p.read_text()),r)
+    def test_quota_denial(self):
+        r,_=self.go(admit=lambda _: {'status':'quota_blocked'}); self.assertEqual(r['status'],'blocked'); self.assertFalse(r['cloud_execution_attempted']); self.assertEqual(len(self.calls),2)
+    def test_protected_test(self):
+        def fake(args,**kw):
+            p=self.fake(args,**kw)
+            if 'exec' in args: (Path(kw['cwd'])/'test_main.py').write_text('changed')
+            return p
+        self.assertEqual(self.go(runner=fake)[0]['status'],'needs_review')
+    def test_extra_file(self):
+        def fake(args,**kw):
+            p=self.fake(args,**kw)
+            if 'exec' in args: (Path(kw['cwd'])/'extra.py').write_text('x=3')
+            return p
+        self.assertEqual(self.go(runner=fake)[0]['status'],'needs_review')
+    def test_zero_tests(self):
+        def fake(args,**kw):
+            if 'sandbox' in args: return subprocess.CompletedProcess(args,0,'','Ran 0 tests in 0.01s\nOK\n')
+            return self.fake(args,**kw)
+        r,_=self.go(runner=fake); self.assertEqual(r['status'],'blocked'); self.assertFalse(r['cloud_execution_attempted'])
+    def test_red_after(self):
+        def fake(args,**kw):
+            if 'sandbox' in args and (Path(kw['cwd'])/'main.py').read_text()=='x=2\n':
+                return subprocess.CompletedProcess(args,1,'','Ran 1 test in 0.01s\nFAILED (failures=1)\n')
+            return self.fake(args,**kw)
+        r,_=self.go(runner=fake); self.assertEqual(r['status'],'needs_review'); self.assertFalse(r['tests_after']['passed'])
+    def test_baseline_permission_failure(self):
+        def fake(args,**kw):
+            if 'sandbox' in args:
+                (Path(kw['cwd'])/'leftover_fixture').mkdir()
+                return subprocess.CompletedProcess(args,1,'','PermissionError: [Errno 13] denied\nRan 5 tests in 0.01s\nFAILED (errors=5)\n')
+            return self.fake(args,**kw)
+        r,_=self.go(runner=fake,admit=lambda _: self.fail('quota must not be read'))
+        self.assertEqual(r['status'],'blocked')
+        self.assertTrue(r['baseline']['infrastructure_error'])
+        self.assertFalse(r['cloud_execution_attempted'])
+        self.assertTrue(r['originals_unchanged'])
+    def test_infrastructure_error_not_hidden_by_output_cap(self):
+        def fake(args,**kw):
+            return subprocess.CompletedProcess(args,1,'PermissionError: denied\n'+'x'*13000+'\nRan 5 tests in 0.01s\nFAILED (errors=5)\n','')
+        result=test_run('codex','unelevated',self.root,['test_main.py'],fake)
+        self.assertTrue(result['infrastructure_error'])
+        self.assertNotIn('PermissionError',result['output'])
+    def test_invalid_name(self):
+        with self.assertRaises(ValueError): source_files(self.root,['../main.py'],['test_main.py'],[])
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='cmd',required=True)
+    sub.add_parser('self-test'); a=sub.add_parser('run')
+    a.add_argument('--project',required=True); a.add_argument('--root',type=Path,default=ROOT)
+    a.add_argument('--edit',action='append',required=True); a.add_argument('--test',action='append',required=True)
+    a.add_argument('--include',action='append',default=[]); a.add_argument('--prompt',required=True)
+    a.add_argument('--estimate',required=True,type=float); a.add_argument('--approve-codex',action='store_true')
+    a.add_argument('--model')
+    a.add_argument('--effort')
+    args=p.parse_args()
+    if args.cmd=='self-test': return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful() else 1
+    try: r,path=run(args.project,args.root,args.edit,args.test,args.include,args.prompt,args.estimate,args.approve_codex,model=args.model,effort=args.effort)
+    except (OSError,ValueError,ImportError,subprocess.TimeoutExpired) as exc: p.error(str(exc))
+    print(json.dumps(r,indent=2,ensure_ascii=True)); print('receipt:',path)
+    return 0 if r['status']=='candidate_tests_passed' else 1
+
+if __name__=='__main__': raise SystemExit(main())
