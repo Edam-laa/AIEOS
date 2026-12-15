@@ -424,6 +424,7 @@ function reviewCloud(turn) {
     ? "Codex reprend sa session précédente avec les fichiers déjà autorisés. Ce message lui est transmis."
     : "Cette demande et les fichiers ci-dessous peuvent être transmis à Codex. L’historique AIEOS reste local.";
   content.append(el("p", scopeText, "muted"));
+  if (r.route.engine === "coding") content.append(el("p", r.route.reason));
   const scope = Object.keys(r.manifest).concat(turn.attachments.map(file => file.name), r.resume_files || []);
   if (scope.length) content.append(el("p", "Fichiers autorisés"));
   if (scope.length) content.append(el("pre", scope.join("\n")));

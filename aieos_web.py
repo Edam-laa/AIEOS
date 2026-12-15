@@ -17,9 +17,9 @@ from urllib.parse import urlsplit, parse_qs, quote
 
 import aieos_dashboard as core
 import aieos_models as models
-from aieos_attachments import IMAGES, PRIVATE_DIRS
+from aieos_attachments import IMAGES, PRIVATE_DIRS, project_files
 from aieos_conversations import Conversations, DATABASE
-from aieos_orchestrator import Orchestrator, named_context, recommend, token_estimate
+from aieos_orchestrator import EDIT, Orchestrator, inferred_tests, named_context, recommend, token_estimate
 from aieos_timeline import timeline
 
 ROOT=Path(__file__).resolve().parent
@@ -252,11 +252,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.sessions.authorize(b['id'],cancel=not b['approved'])
                 d={'updated':True}
             elif self.path=='/api/recommend':
-                catalog = self.server.models(local=True,codex=b.get('mode') in ('codex','coding'))
+                catalog = self.server.models(local=True,codex=b.get('mode', 'auto') in ('auto','codex','coding'))
                 attachments = b.get('attachments', [])
                 previews = [(n,'',IMAGES.get(Path(n).suffix.lower()),None) for n in attachments]
                 if b.get('project') and not b.get('files') and b.get('mode', 'auto') in ('auto', 'local'):
                     b['files'] = named_context(project_root(b['project']), b.get('prompt', ''))
+                    if b.get('mode', 'auto') == 'auto' and EDIT.search(b.get('prompt', '')):
+                        b['tests'] = list(dict.fromkeys((b.get('tests') or []) + [name for name in b['files']
+                                           if Path(name).name.startswith('test_') or Path(name).stem.endswith('_test')]))
+                        b['files'] = [name for name in b['files'] if name not in b['tests']]
+                if (b.get('project') and b.get('mode', 'auto') == 'auto' and b.get('estimate')
+                        and not b.get('tests') and b.get('files')):
+                    b['tests'] = inferred_tests(project_root(b['project']), b['files'])
+                if b.get('project') and b.get('files'):
+                    b['source_bytes'] = sum(path.stat().st_size for path in
+                                            project_files(project_root(b['project']), b['files']).files.values())
                 d={**recommend(b,catalog,previews),'tokens':token_estimate(b.get('prompt',''))}
             elif self.path=='/api/run':
                 if b.get('mode') in ('codex','coding'):

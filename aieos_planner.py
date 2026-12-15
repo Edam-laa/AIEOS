@@ -69,8 +69,8 @@ def validate_tasks(raw, allowed, *, local_handoff=False):
             raise ValueError('Python/Codex task requires one file')
         if t['engine']=='codex' and len(Path(files[0]).parts)!=1:
             raise ValueError('Codex adapter accepts root-level file only')
-        # Dependency results are never silently sent to another engine.
-        if deps and not (local_handoff and t['engine'] == 'local'):
+        # The conversation path records dependencies and requires separate consent for Codex.
+        if deps and not (local_handoff and t['engine'] in ('local', 'python', 'codex')):
             t={**t,'engine':'review','suggested_engine':t['engine'],
                'review_reason':'Dependent task requires explicit review and context handoff'}
         out.append({**t,'status':'pending'})
@@ -90,7 +90,7 @@ def ollama_plan(prompt, metadata, *, model=None, num_ctx=4096, local_handoff=Fal
     system = SYSTEM
     if local_handoff:
         system = system.replace('Mark dependent synthesis as review if it needs previous outputs.',
-                                'Use local for a dependent synthesis that needs only the outputs of local tasks.')
+                                'Dependent local or Python tasks may use recorded outputs. Codex tasks may use them only after separate explicit cloud authorization; keep Codex to one root-level file.')
     r=request('/api/chat',{'model':model,'messages':[{'role':'system','content':system},
         {'role':'user','content':content}],'format':SCHEMA,'stream':False,'think':False,
         'keep_alive':'5m','options':{'num_ctx':num_ctx,'num_predict':1024,'temperature':0}})

@@ -175,6 +175,8 @@ class ConversationsTest(unittest.TestCase):
             self.assertEqual(row['request']['prompt'], text)
             self.assertEqual(row['request']['route']['engine'], 'python')
             self.assertEqual(row['result']['answer'], 'Projet Tilleul')
+            self.assertEqual(row['result']['efficiency']['python_calls_avoided'], 1)
+            self.assertEqual(row['result']['efficiency']['llm_calls_observed'], 0)
             self.assertFalse(self.calls)
             self.assertIn('Lecture', [e['kind'] for e in self.api('events?turn=' + turn)])
         self.gate.clear()
@@ -247,8 +249,9 @@ class ConversationsTest(unittest.TestCase):
             self.turn(conv, 'Résume ce document', attachments=[item])
             self.wait_for(conv, 'completed')
             turn = self.turn(conv, 'Résume ce document', attachments=[item])
-            self.wait_for(conv, 'completed')
+            cached = self.wait_for(conv, 'completed')
             self.assertTrue(any('analyse réutilisée' in e['detail'] for e in self.api('events?turn=' + turn)))
+            self.assertGreaterEqual(cached['result']['efficiency']['cache_hits'], 1)
 
     def test_local_plan_passes_real_dependency_output(self):
         with self.running():
@@ -263,6 +266,89 @@ class ConversationsTest(unittest.TestCase):
             self.assertIn('Planification', [e['kind'] for e in events])
             saved = self.api('report?kind=plan&id=' + turn)['report']
             self.assertEqual(saved['tasks'][-1]['status'], 'local_answered')
+
+    def test_unnamed_context_and_capability_routing(self):
+        from aieos_orchestrator import named_context, recommend
+        (self.root/'router.py').write_text('def route_request():\n    return "ollama"\n', encoding='utf-8')
+        (self.root/'unrelated.py').write_text('def color():\n    return "blue"\n', encoding='utf-8')
+        (self.root/'coding_jobs').mkdir()
+        (self.root/'coding_jobs'/'router.py').write_text('private', encoding='utf-8')
+        (self.root/'.env').write_text('PRIVATE=1', encoding='utf-8')
+        names = named_context(self.root, 'Diagnostic du routage des demandes')
+        self.assertIn('router.py', names)
+        self.assertNotIn('unrelated.py', names)
+        self.assertNotIn('.env', names)
+        self.assertEqual(recommend({'prompt':'Analyse cette image','mode':'auto','files':[],
+                                    'estimate':5}, {**self.discovery(), 'local': []},
+                                   [('image.png','', 'image/png',b'')])['engine'], 'codex')
+        self.assertEqual(recommend({'prompt':'Audit de l’architecture','mode':'auto',
+                                    'files':['README.md','module.py'], 'source_bytes':30000,
+                                    'estimate':5}, self.discovery())['engine'], 'codex')
+
+    def test_auto_edit_keeps_inferred_tests_out_of_editable_files(self):
+        from aieos_orchestrator import request_for
+        (self.root/'test_module.py').write_text('from module import answer\n',encoding='utf-8')
+        with patch('aieos_orchestrator.instruction_scope', return_value={}):
+            request = request_for(self.root, {'prompt':'Corrige module', 'mode':'auto',
+                                              'estimate':5}, self.discovery(), [])
+        self.assertEqual(request['route']['engine'], 'coding')
+        self.assertIn('module.py',request['files'])
+        self.assertNotIn('test_module.py',request['files'])
+        self.assertIn('test_module.py',request['tests'])
+
+    def test_plan_python_codex_local_handoff_requires_approval(self):
+        def plan(*_args, **_kwargs):
+            return {'tasks': [
+                {'id':'T1','engine':'python','goal':'Lis la première ligne de README.md',
+                 'acceptance':'Première ligne exacte','files':['README.md'],'depends_on':[]},
+                {'id':'T2','engine':'codex','goal':'Analyse le module',
+                 'acceptance':'Constat vérifiable','files':['module.py'],'depends_on':['T1']},
+                {'id':'T3','engine':'local','goal':'Croiser les résultats',
+                 'acceptance':'Synthèse','files':['README.md'],'depends_on':['T2']},
+            ]}, {'input_tokens':25,'output_tokens':10}
+        with self.running():
+            self.server.orchestrator.planner = plan
+            conv = self.conversation()
+            original = self.turn(conv, 'Audit de l’architecture et des modules',
+                                 files=['README.md','module.py'])
+            row = self.wait_for(conv, 'needs_review')
+            self.assertEqual(row['result']['tasks'][0]['analysis']['answer'], 'Projet Tilleul')
+            self.assertEqual(row['result']['tasks'][1]['status'], 'approval_required')
+            self.assertEqual(row['result']['efficiency']['python_calls_avoided'], 1)
+            self.assertEqual(self.cloud_calls, [])
+            delegated = self.turn(conv, 'Autorise T2 du plan', estimate=5)
+            waiting = self.wait_for(conv, 'approval_required')
+            self.assertEqual(waiting['id'], delegated)
+            self.assertEqual(waiting['request']['delegation'], {'plan_id':original, 'task_id':'T2'})
+            self.assertIn('Projet Tilleul', waiting['request']['prompt'])
+            self.assertEqual(self.cloud_calls, [])
+            self.api('authorize', {'id':delegated,'approved':True})
+            final = self.wait_for(conv, 'completed')
+            self.assertEqual(final['result']['plan_status'], 'completed')
+            self.assertEqual(final['result']['tasks'][-1]['status'], 'local_answered')
+            self.assertTrue(any('Réponse Codex simulée.' in call['content'] for call in self.calls))
+            self.assertEqual(final['thread_id'], THREAD)
+            report = self.api('report?kind=plan&id=' + original)['report']
+            self.assertEqual(report['status'], 'completed')
+            self.assertEqual(report['tasks'][1]['analysis']['usage'], {'input_tokens':50})
+            self.assertTrue(any(x.get('input_tokens') == 50 for x in
+                                final['result']['efficiency']['observed_usage']))
+
+    def test_plan_delegation_rejects_changed_sources_before_cloud(self):
+        def plan(*_args, **_kwargs):
+            return {'tasks': [{'id':'T1','engine':'codex','goal':'Analyse le module',
+                               'acceptance':'Constat précis','files':['module.py'],
+                               'depends_on':[]}]}, {'input_tokens':12}
+        with self.running():
+            self.server.orchestrator.planner = plan
+            conv = self.conversation()
+            self.turn(conv, 'Audit de l’architecture et des modules',
+                      files=['README.md','module.py'])
+            self.wait_for(conv, 'needs_review')
+            (self.root/'module.py').write_text('answer = 99\n',encoding='utf-8')
+            with self.assertRaises(HTTPError):
+                self.turn(conv, 'Autorise T1 du plan', estimate=5)
+            self.assertEqual(self.cloud_calls, [])
 
     def test_cloud_approval_quota_restart_and_resume(self):
         self.quota_remaining = 20

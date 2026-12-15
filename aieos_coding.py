@@ -107,6 +107,30 @@ def sandbox_args(exe, mode, command):
     return [exe,'-c','windows.sandbox='+json.dumps(mode),'-c','sandbox_mode="workspace-write"',
             '-c','sandbox_workspace_write.network_access=false','sandbox','--'] + command
 
+
+def workspace_write_preflight(exe, mode, stage, runner):
+    """Verify staged writes work and a sibling write is denied before any model turn."""
+    inside = Path(stage) / ('aieos-write-' + uuid.uuid4().hex)
+    outside = Path(stage).parent / ('aieos-outside-' + uuid.uuid4().hex)
+    probe = ('from pathlib import Path\nimport sys\n'
+             'Path(sys.argv[1]).write_text("ok")\n'
+             'try:\n    Path(sys.argv[2]).write_text("bad")\n'
+             'except (PermissionError, OSError):\n    print("AIEOS_WRITE_SCOPE_OK")\n'
+             'else:\n    sys.exit(3)\n')
+    try:
+        result = invoke(sandbox_args(exe, mode, [sys.executable, '-I', '-B', '-c', probe,
+                                                  str(inside), str(outside)]), stage, 30, runner)
+        ok = result.returncode == 0 and (result.stdout or '').strip() == 'AIEOS_WRITE_SCOPE_OK'
+        ok = ok and inside.read_text(encoding='utf-8') == 'ok' and not outside.exists()
+    except (OSError, subprocess.TimeoutExpired):
+        ok = False
+    finally:
+        inside.unlink(missing_ok=True)
+        outside.unlink(missing_ok=True)
+    return {'status': 'passed' if ok else 'blocked',
+            'reason': ('Écriture dans la copie et refus hors copie vérifiés; les lectures du compte restent possibles.'
+                       if ok else 'Le sandbox workspace-write n’a pas confirmé le périmètre des écritures.')}
+
 def test_run(exe, mode, stage, tests, runner, flags=None):
     tests_cmd = [sys.executable,'-B','-m','unittest','-v']+[Path(t).stem for t in tests]
     args = ([exe,*flags,'sandbox','--permission-profile','aieos_mission','--include-managed-config','--',*tests_cmd]
@@ -134,7 +158,8 @@ def live_mode():
 
 def run(project, root, edits, tests, includes, prompt, estimate, approved=False, *,
         runner=subprocess.run, finder=shutil.which, admit=live_admit, mode_reader=live_mode, model=None, effort=None,
-        emit=None, jobs=None, expected_sources=None, images=(), scoped=False, approved_instructions=None):
+        emit=None, jobs=None, expected_sources=None, images=(), scoped=False, approved_instructions=None,
+        broader_read_consent=False):
     root = Path(root).resolve(strict=True)
     if not project.strip() or not prompt.strip():
         raise ValueError('Project and prompt required')
@@ -151,6 +176,7 @@ def run(project, root, edits, tests, includes, prompt, estimate, approved=False,
     if not exe: raise ValueError('Codex not found')
     mode = mode_reader()
     if mode not in ('unelevated','elevated','mxc'): raise ValueError('Invalid Windows sandbox selector')
+    configured_mode = mode
     login = invoke([exe,'login','status'],root,20,runner)
     if login.returncode != 0 or 'logged in using chatgpt' not in ((login.stdout or '')+' '+(login.stderr or '')).lower():
         return {'status':'blocked','reason':'ChatGPT login not confirmed','cloud_execution_attempted':False},None
@@ -166,7 +192,8 @@ def run(project, root, edits, tests, includes, prompt, estimate, approved=False,
               'prompt':prompt,'editable':edits,'tests':tests,'includes':includes,
               'source_sha256':{n:digest(b) for n,b in original.items()},
               'created_utc':now(),'status':'preflight','cloud_execution_attempted':False,
-              'estimate_percent':estimate,'windows_sandbox':mode}
+              'estimate_percent':estimate,'windows_sandbox_configured':configured_mode,
+              'windows_sandbox':mode}
     save(path,report)
     try:
         from aieos_codex import scoped_preflight, scoped_windows_flags
@@ -177,8 +204,31 @@ def run(project, root, edits, tests, includes, prompt, estimate, approved=False,
             if emit:
                 emit('Sandbox Windows', check)
             if check['status'] != 'passed':
-                report.update(status='blocked', reason=check['reason'])
-                return report,path
+                if configured_mode == 'unelevated':
+                    mxc_flags = scoped_windows_flags('mxc',stage,write=True)
+                    mxc_check = scoped_preflight(exe,stage,edits[0],runner,mxc_flags)
+                    report['mxc_preflight'] = mxc_check
+                    if emit:
+                        emit('Sandbox Windows MXC', mxc_check)
+                    if mxc_check['status'] == 'passed':
+                        mode, flags, check = 'mxc', mxc_flags, mxc_check
+                        report['windows_sandbox'] = mode
+                if check['status'] != 'passed' and broader_read_consent:
+                    for candidate in dict.fromkeys(('mxc', configured_mode)):
+                        broad_check = workspace_write_preflight(exe,candidate,stage,runner)
+                        report['fallback_preflight'] = broad_check
+                        if emit:
+                            emit('Sandbox Windows', broad_check)
+                        if broad_check['status'] == 'passed':
+                            mode, flags, check = candidate, None, broad_check
+                            report['windows_sandbox'] = mode
+                            report['sandbox_read_scope'] = 'host-readable; explicit authorization after disclosure'
+                            break
+                if check['status'] != 'passed':
+                    report.update(status='blocked', reason=check['reason'])
+                    return report,path
+        if flags:
+            report['sandbox_read_scope'] = 'restricted'
         # Confirm independent tests can start, with same Python interpreter and sandbox.
         # A red baseline is allowed (a feature may not exist yet), but discovery must work.
         baseline = test_run(exe,mode,stage,tests,runner,flags)
@@ -316,6 +366,62 @@ class Tests(unittest.TestCase):
         self.assertNotIn('PermissionError',result['output'])
     def test_invalid_name(self):
         with self.assertRaises(ValueError): source_files(self.root,['../main.py'],['test_main.py'],[])
+    def test_restricted_read_fallback_requires_disclosed_consent(self):
+        def fake(args, **kw):
+            self.calls.append(args)
+            if 'login' in args:
+                return subprocess.CompletedProcess(args,0,'Logged in using ChatGPT','')
+            if 'sandbox' in args and '--permission-profile' in args:
+                return subprocess.CompletedProcess(args,1,'','restricted read-only access requires mxc')
+            if 'sandbox' in args:
+                child = args[args.index('--') + 1:]
+                if '-c' in child:
+                    Path(child[-2]).write_text('ok',encoding='utf-8')
+                    return subprocess.CompletedProcess(args,0,'AIEOS_WRITE_SCOPE_OK','')
+                return subprocess.CompletedProcess(args,0,'','Ran 1 test in 0.01s\n\nOK\n')
+            (Path(kw['cwd'])/'main.py').write_text('x=2\n')
+            return subprocess.CompletedProcess(args,0,'{"type":"turn.completed"}\n','')
+        with patch(__name__+'.ROOT', self.root), patch.dict(os.environ,{'OPENAI_API_KEY':'','CODEX_API_KEY':''}), \
+             patch('aieos_codex_session.verify_instructions', return_value=None):
+            common = dict(runner=fake, finder=lambda _: 'codex',
+                          admit=lambda _: {'status':'candidate_only'},
+                          mode_reader=lambda:'unelevated', scoped=True,
+                          approved_instructions={})
+            blocked, _ = run('P',self.root,['main.py'],['test_main.py'],[],'change x',5,True,
+                             broader_read_consent=False, **common)
+            self.assertEqual(blocked['status'],'blocked')
+            self.assertFalse(blocked['cloud_execution_attempted'])
+            self.assertNotIn('sandbox_read_scope', blocked)
+            passed, _ = run('P',self.root,['main.py'],['test_main.py'],[],'change x',5,True,
+                            broader_read_consent=True, **common)
+            self.assertEqual(passed['status'],'candidate_tests_passed')
+            self.assertIn('host-readable', passed['sandbox_read_scope'])
+            self.assertEqual(passed['fallback_preflight']['status'],'passed')
+            self.assertTrue(passed['originals_unchanged'])
+    def test_unelevated_uses_verified_mxc_restricted_reads(self):
+        def fake(args, **kw):
+            if 'login' in args:
+                return subprocess.CompletedProcess(args,0,'Logged in using ChatGPT','')
+            if 'sandbox' in args and '--permission-profile' in args:
+                if '-c' in args[args.index('--') + 1:]:
+                    if 'windows.sandbox="unelevated"' in args:
+                        return subprocess.CompletedProcess(args,1,'','restricted read-only access requires mxc')
+                    return subprocess.CompletedProcess(args,0,'AIEOS_SCOPE_OK','')
+                return subprocess.CompletedProcess(args,0,'','Ran 1 test in 0.01s\n\nOK\n')
+            if 'sandbox' in args:
+                return subprocess.CompletedProcess(args,0,'','Ran 1 test in 0.01s\n\nOK\n')
+            (Path(kw['cwd'])/'main.py').write_text('x=2\n')
+            return subprocess.CompletedProcess(args,0,'{"type":"turn.completed"}\n','')
+        with patch(__name__+'.ROOT', self.root), patch.dict(os.environ,{'OPENAI_API_KEY':'','CODEX_API_KEY':''}), \
+             patch('aieos_codex_session.verify_instructions', return_value=None):
+            report, _ = run('P',self.root,['main.py'],['test_main.py'],[],'change x',5,True,
+                            runner=fake,finder=lambda _: 'codex',admit=lambda _: {'status':'candidate_only'},
+                            mode_reader=lambda:'unelevated',scoped=True,approved_instructions={})
+        self.assertEqual(report['status'],'candidate_tests_passed')
+        self.assertEqual(report['windows_sandbox_configured'],'unelevated')
+        self.assertEqual(report['windows_sandbox'],'mxc')
+        self.assertEqual(report['sandbox_read_scope'],'restricted')
+        self.assertNotIn('fallback_preflight',report)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__); sub=p.add_subparsers(dest='cmd',required=True)

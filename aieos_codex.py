@@ -231,10 +231,11 @@ def scoped_preflight(exe, root, filename, runner, flags):
     finally:
         outside.unlink(missing_ok=True)
     if ok:
-        return {'status':'passed','reason':'Lecture de la copie et refus hors périmètre vérifiés'}
+        return {'status':'passed','reason':'Lecture de la copie et refus hors périmètre vérifiés',
+                'restricted_unsupported': False}
     reason = ('Ce backend Windows ne prend pas en charge les lectures restreintes.'
               if restricted_unsupported else 'Le sandbox Windows n’a pas confirmé le périmètre de lecture.')
-    return {'status':'blocked','reason':reason}
+    return {'status':'blocked','reason':reason, 'restricted_unsupported':restricted_unsupported}
 
 
 def mission_events(raw, rc, expected=None, *, require_command=True):
