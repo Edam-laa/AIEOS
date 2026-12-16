@@ -5,6 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import uuid
 
 from aieos_attachments import cloud_check, fingerprint, snapshot
@@ -123,7 +124,10 @@ def text_session(executable, stage, prompt, model, effort, images, resume, emit,
             result['cloud_execution_attempted'] = True
             send({'id':3,'method':'turn/start','params':turn})
             pending = []
-            response(3, pending.append)
+            accepted = response(3, pending.append) or {}
+            turn_id = (accepted.get('turn') or {}).get('id')
+            deltas = {}
+            last_emit = None
             emit('Périmètre Codex', {'status':'accepted','reason':'Tour accepté sans environnement d’exécution'})
             while True:
                 message = pending.pop(0) if pending else receive()
@@ -131,10 +135,24 @@ def text_session(executable, stage, prompt, model, effort, images, resume, emit,
                 data = message.get('params') or {}
                 if data.get('threadId') != thread_id:
                     continue
+                if turn_id and data.get('turnId') and data['turnId'] != turn_id:
+                    continue
+                if name == 'item/agentMessage/delta':
+                    delta, item_id = data.get('delta'), data.get('itemId')
+                    if isinstance(delta, str) and isinstance(item_id, str):
+                        deltas[item_id] = deltas.get(item_id, '') + delta
+                        if last_emit is None or time.monotonic() - last_emit >= .2 or len(deltas[item_id]) >= 1024:
+                            for key, chunk in deltas.items():
+                                emit('codex_line', json.dumps({'type':'item.agent_message.delta','item_id':key,'delta':chunk}))
+                            deltas.clear()
+                            last_emit = time.monotonic()
                 if name == 'item/completed':
                     item = data['item']
                     if item['type'] == 'agentMessage':
                         result['answer'] = item.get('text')
+                        deltas.pop(item.get('id'), None)
+                        emit('codex_line', json.dumps({'type':'item.completed',
+                             'item':{'type':'agent_message','id':item.get('id'),'text':item.get('text')}}))
                     if item['type'] in {'commandExecution','fileChange','mcpToolCall','webSearch',
                                         'collabAgentToolCall','dynamicToolCall'}:
                         raise ValueError('Le serveur a signalé un outil inattendu dans le tour sans environnement.')
@@ -147,6 +165,8 @@ def text_session(executable, stage, prompt, model, effort, images, resume, emit,
                         result['usage'] = usage
                         emit('Tokens observés',{'reason':'Codex',**usage})
                 elif name == 'turn/completed':
+                    if turn_id and data['turn'].get('id') != turn_id:
+                        continue
                     if data['turn']['status'] != 'completed' or not result.get('answer'):
                         raise ValueError('Le tour Codex s’est terminé sans réponse exploitable.')
                     return dict(result,status='completed_unverified')

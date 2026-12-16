@@ -1,6 +1,24 @@
 # Checkpoint technique AIEOS
 
-État du 15 décembre 2026, base `72903f127c2300265940c66a3c0450d2288ed726`, branche `review/conversational-mvp`.
+Stabilisation du 16 décembre 2026 à partir de `3fb26cf1f7b845bdd6f38b995db75caf9a68e57a`, branche `review/conversational-mvp`.
+
+## Stabilisation des agents
+
+- **Contexte et routage.** La sélection automatique combine la liste Git des fichiers suivis ou non ignorés, une vérification des exclusions pour les fichiers suivis eux-mêmes, le filtre de confidentialité et le classement des chemins, déclarations et imports. Les anciens `codex_probe_*.json` et `codex_run_*.json` sont exclus. Les inventaires structurels, recherches littérales, comparaisons et commandes Git de lecture dédiées s’exécutent avec Python. Un audit qualitatif peut ajouter une synthèse Ollama ou proposer Codex directement lorsque le contexte est trop large, avec estimation et consentement. Une interdiction explicite empêche la préparation d’un appel cloud et la délégation du plan.
+- **Exécution locale.** Nemotron et Qwen restent dans le catalogue existant. Ollama peut proposer un seul remplacement littéral dans un petit fichier Python si l’utilisateur demande une copie protégée et fournit des tests. Python valide le remplacement et la syntaxe. Le Coding Executor exécute les tests indépendants sous le profil Windows restreint, compare les originaux et conserve le diff et le reçu. Si le profil restreint échoue, le candidat local reste bloqué. Les commandes générales et les modifications automatiques des originaux restent hors de ce parcours.
+- **Conversation.** Ollama transmet le contenu public de son flux. App Server transmet les fragments `item/agentMessage/delta` du tour courant et le texte final des messages observés. Codex CLI est consommé en JSONL et affiche les messages à leur arrivée, notamment lorsque l’item est terminé. Le journal projette les événements de commande, de fichiers, de tests et d’agents disponibles. Le lien natif utilise l’identifiant de session reçu. L’interface rend les tableaux, titres, listes et blocs de code en construisant du DOM à partir de texte. [Codex App Server](https://learn.chatgpt.com/docs/app-server) · [Codex CLI en mode non interactif](https://learn.chatgpt.com/docs/non-interactive-mode#make-output-machine-readable) · [Ollama Chat API](https://docs.ollama.com/api/chat)
+- **Reprise et mesures.** Un échec local indique la cause observable et autorise au plus un essai automatique supplémentaire avec un plafond borné. Les fragments valides, les plans et les événements restent sur disque. Une reprise locale explicite vérifie les SHA des sources et reprend les pièces initiales. L’escalade prépare un tour Codex distinct avec les résultats partiels à examiner et le périmètre affiché avant consentement. La file SQLite garde un seul tour actif par conversation et ne rejoue pas un tour cloud interrompu. Le journal distingue les appels locaux, les tours cloud, les opérations Python, les réutilisations, les échecs et les reprises. Les tokens affichés sont ceux reçus des fournisseurs. Le contrôle des sources, le diff et les tests sont consignés comme preuves de qualité.
+
+| Vérification du 16 décembre | Résultat observé |
+| --- | --- |
+| Suite hors ligne | 163 tests, dont les scénarios de sélection Git, contexte d’architecture, référence inventée, reprise locale, autorisation et candidat protégé. |
+| Demande d’architecture sur le dépôt réel | Python a retenu `aieos_orchestrator.py`, `aieos_graph.py`, `aieos_planner.py` et deux dépendances. Une opération déterministe, zéro appel Ollama, zéro tour cloud. |
+| Ollama local réel | Une première synthèse Nemotron en streaming a terminé en un appel, avec 823 tokens en entrée et 274 en sortie, mais a cité un fichier inexistant. Le parcours final distingue désormais la vue structurelle Python et contrôle les références de la synthèse. |
+| Correction réelle sur copie de démonstration | Un appel Ollama, 131 tokens en entrée et 23 en sortie. Le test après remplacement a réussi sous sandbox Windows, le diff existe et le fichier original est resté identique. Zéro tour cloud. |
+| Navigateur intégré | Texte simulé affiché en cours de tour, puis titre, tableau et bloc de code visibles. La réponse est retrouvée après rechargement depuis la conversation sauvegardée. |
+| Codex installé | `codex-cli 0.178.0-alpha.5`. Les notifications App Server, l’isolation des autres tours et l’absence de raisonnement dans les événements publics sont couvertes hors ligne. |
+
+Les imports décrivent des dépendances statiques et la sélection reste bornée. La conformité des références d’une synthèse ne prouve pas chacune de ses conclusions. Le journal montre l’activité des agents uniquement quand le transport la signale. L’adaptateur App Server de lecture conserve son mode sans environnement. Le streaming Codex réel, l’activité native d’un sous-agent et l’ouverture native pendant un nouveau tour restent à vérifier lors d’une mission autorisée. Une opération cloud déjà partie et interrompue doit être examinée avant une nouvelle demande.
 
 ## Parcours opérationnels
 
@@ -11,7 +29,7 @@
 - Le prompt original, les conversations, les checkpoints LangGraph des tours locaux, les journaux, les reçus et les liens Codex natifs sont conservés. Le journal `Efficacité` et le résultat de chaque tour indiquent le nombre d’appels évités par Python, les utilisations du cache et les compteurs de tokens effectivement reçus. Les estimations de quota restent distinctes de ces compteurs.
 - Les missions Codex passent par un écran d’autorisation et un contrôle de quota. Une demande bloquée reste en attente. Les identifiants de session observés alimentent le lien d’ouverture dans Codex. Le Coding Executor prépare un diff sur des copies et vérifie le candidat avec des tests indépendants.
 
-## Preuves de validation
+## Preuves de validation du checkpoint du 15 décembre
 
 | Vérification | Résultat observé |
 | --- | --- |
@@ -28,7 +46,7 @@ La commande complète des tests hors ligne figure dans le [README](README.md#vé
 ## Limites et sandbox Windows
 
 - Le Coding Executor essaie le profil de lectures restreintes du backend configuré, puis MXC sous le même profil si `unelevated` échoue. MXC a réussi les contrôles natifs sur ce PC, ce qui rétablit la préparation et les tests indépendants sans élargir les lectures. Si les lectures restreintes échouent aussi, le repli `workspace-write` exige l’autorisation donnée après affichage de son périmètre plus large, puis un contrôle réel de l’écriture dans la copie et du refus hors copie. Ce repli peut lire d’autres fichiers accessibles au compte. Le réseau reste désactivé et un échec bloque l’inférence. Aucun tour Codex de développement réel n’a été lancé pour cette validation. [Documentation du sandbox Windows de Codex](https://learn.chatgpt.com/docs/windows/windows-sandbox)
-- La recherche automatique est lexicale et bornée aux 500 premiers fichiers admissibles, à quatre niveaux et à 12 Ko lus par fichier. Elle peut manquer une relation conceptuelle sans mots communs. L’utilisateur peut toujours choisir les fichiers manuellement. Une tâche Codex planifiée reste en attente tant qu’un tour séparé n’a pas reçu une estimation de quota et une autorisation explicite. Les plans qui nécessitent des actions externes ou une modification sans tests restent en revue.
+- La recherche automatique classe jusqu’à 500 chemins et utilise les 12 premiers Ko pour le classement. Hors dépôt Git, le parcours de découverte descend jusqu’à quatre niveaux. Elle peut manquer une relation sans indice lexical ou statique. L’utilisateur peut choisir les fichiers manuellement. Une tâche Codex planifiée exige une estimation et une autorisation explicite dans un tour séparé.
 - Les images nécessitent un modèle dont le catalogue confirme la capacité image. Sur les modèles Ollama vérifiés, cette capacité est indisponible. L’extraction PDF exige une couche de texte et un `pdftotext` fonctionnel. Les formats XLS historiques et l’OCR sont hors du MVP.
 - L’estimation de quota est une estimation manuelle. Les compteurs réellement reçus apparaissent dans le journal. Les Skills, MCP et sous-agents sont inventoriés, et l’activation de capacités supplémentaires se fait dans Codex natif.
 

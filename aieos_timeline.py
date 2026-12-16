@@ -27,10 +27,13 @@ def observed(raw):
         item = event.get('item') or {}
         if kind in ('error','turn.failed'):
             rows.append(('Erreur', str(event.get('message') or event.get('error') or kind)[:500]))
-        if kind != 'item.completed' or not isinstance(item, dict):
+        if kind not in ('item.started', 'item.completed') or not isinstance(item, dict):
             continue
         tool = item.get('type')
         if tool == 'command_execution':
+            if kind == 'item.started':
+                rows.append(('Commande en cours', str(item.get('command') or '')[:500]))
+                continue
             failed = item.get('status')=='failed' or re.search(
                 'access denied|permission denied|accès refus|unauthorizedaccess|blocked by policy',
                 str(item.get('aggregated_output','')), re.I)
@@ -38,9 +41,11 @@ def observed(raw):
         elif tool == 'file_change':
             for change in item.get('changes') or []:
                 if isinstance(change, dict):
-                    rows.append(('Modification signalée', f"{change.get('path')} · {item.get('status','')}"))
-        elif tool == 'collab_tool_call':
-            rows.append(('Sous-tâche', str(item.get('tool') or tool)+' · '+str(item.get('status',''))))
+                    action = {'add':'Création', 'delete':'Suppression', 'update':'Modification'}.get(
+                        str(change.get('kind')), 'Changement')
+                    rows.append((action + ' signalé(e)', f"{change.get('path')} · {item.get('status','')}"))
+        elif tool in ('collab_tool_call', 'collab_agent_tool_call'):
+            rows.append(('Activité agent Codex', str(item.get('tool') or tool)+' · '+str(item.get('status',''))))
     return rows
 
 

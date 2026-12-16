@@ -24,6 +24,21 @@ def turn_view(row):
     return result
 
 
+def partial_text(events):
+    messages = {}
+    for data in events:
+        if not isinstance(data, dict):
+            continue
+        key = data['item'] if isinstance(data.get('item'), str) else 'message'
+        if data.get('reset'):
+            messages[key] = ''
+        elif isinstance(data.get('text'), str):
+            messages[key] = data['text'][:256000]
+        elif isinstance(data.get('delta'), str):
+            messages[key] = (messages.get(key,'') + data['delta'])[:256000]
+    return '\n\n'.join(filter(None, messages.values()))[:256000]
+
+
 class Conversations:
     def __init__(self, path=DATABASE):
         self.path = Path(path)
@@ -125,7 +140,8 @@ class Conversations:
             previous = db.execute('SELECT conversation,request FROM turns WHERE id=?', (ident,)).fetchone()
             if previous:
                 stored = json.loads(previous['request'])
-                fields = ('prompt', 'mode', 'model', 'effort', 'files', 'tests', 'includes', 'estimate', 'reserve', 'resume_from')
+                fields = ('prompt', 'mode', 'model', 'effort', 'files', 'tests', 'includes', 'estimate',
+                          'reserve', 'resume_from', 'retry_from', 'escalate_from', 'delegation')
                 if previous['conversation'] == conversation and all(stored.get(k) == request.get(k) for k in fields):
                     digests = [(r['name'], r['digest']) for r in db.execute(
                         'SELECT name,digest FROM attachments WHERE turn=? ORDER BY rowid', (ident,))]
@@ -233,6 +249,11 @@ class Conversations:
         with self.db() as db:
             for row in db.execute("SELECT id FROM turns WHERE status='running'").fetchall():
                 result = {'reason': 'Exécution interrompue. Vérifiez le journal avant une nouvelle demande.'}
+                fragments = db.execute("SELECT data FROM events WHERE turn=? AND kind='Réponse partielle' ORDER BY id",
+                                       (row['id'],))
+                partial = partial_text(json.loads(event['data']) for event in fragments if event['data'])
+                if partial:
+                    result['partial_answer'] = partial
                 db.execute("UPDATE turns SET status='interrupted',approved=0,updated=?,result=? WHERE id=?",
                            (now(), encode(result), row['id']))
                 self.record(db, row['id'], 'Statut', 'interrupted', result)

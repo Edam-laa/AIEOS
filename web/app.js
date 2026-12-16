@@ -8,12 +8,12 @@ const statusLabels = {
   waiting_quota: "En attente de quota", completed: "Terminée", needs_review: "À examiner",
   cancelled: "Annulée", interrupted: "Interrompue"
 };
-const engines = {local: "Ollama", codex: "Codex", coding: "Codex · développement", python: "Python"};
+const engines = {local: "Ollama", local_edit: "Ollama · copie protégée", codex: "Codex", coding: "Codex · développement", python: "Python"};
 const state = {
   id: null, project: null, list: [], files: [], uploads: [], flight: false, busy: false,
   current: null, models: {local: [], codex: [], errors: []}, eventTurn: null,
   eventCursor: 0, turnKey: "", selection: 0, recommendation: 0, updatePending: false, submitAttempt: null,
-  resumeFrom: null
+  resumeFrom: null, escalateFrom: null, preview: {id: null, cursor: 0, items: new Map()}
 };
 const project = $("project");
 const composer = $("composer");
@@ -128,6 +128,7 @@ function toggleJournal(open) {
 }
 
 function resetDraft() {
+  state.escalateFrom = null;
   prompt.value = "";
   for (const file of state.uploads) if (file.preview) URL.revokeObjectURL(file.preview);
   state.uploads = [];
@@ -181,24 +182,97 @@ function jumpToLatest() {
   messages.scrollTop = messages.scrollHeight;
 }
 
+function inlineMarkdown(node, value) {
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g;
+  let end = 0;
+  for (const match of value.matchAll(pattern)) {
+    node.append(document.createTextNode(value.slice(end, match.index)));
+    const tokenText = match[0];
+    if (tokenText.startsWith("`")) node.append(el("code", tokenText.slice(1, -1)));
+    else if (tokenText.startsWith("**")) node.append(el("strong", tokenText.slice(2, -2)));
+    else if (tokenText.startsWith("*")) node.append(el("em", tokenText.slice(1, -1)));
+    else {
+      const split = tokenText.indexOf("](");
+      const link = el("a", tokenText.slice(1, split));
+      link.href = tokenText.slice(split + 2, -1);
+      link.rel = "noopener noreferrer";
+      link.target = "_blank";
+      node.append(link);
+    }
+    end = match.index + tokenText.length;
+  }
+  node.append(document.createTextNode(value.slice(end)));
+}
+
 function richText(value) {
   const target = el("div", "", "message-content");
-  const parts = String(value).split(/^```[^\r\n]*\r?\n/m);
-  if (parts.length === 1) {
-    target.textContent = String(value);
-    return target;
-  }
-  for (const [index, part] of parts.entries()) {
-    if (index % 2 === 0) {
-      target.append(document.createTextNode(part));
-      continue;
+  const lines = String(value).replaceAll("\r\n", "\n").split("\n");
+  const cells = line => line.trim().replace(/^\||\|$/g, "").split(/(?<!\\)\|/g)
+    .map(cell => cell.trim().replaceAll("\\|", "|"));
+  const listItem = /^\s*(?:([-*+])|(\d+)\.)\s+(.+)/;
+  const followsTable = i => lines[i]?.includes("|") && lines[i + 1]?.includes("|") &&
+    cells(lines[i + 1]).length === cells(lines[i]).length &&
+    cells(lines[i + 1]).every(cell => /^:?-{3,}:?$/.test(cell));
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i++];
+    const fence = line.match(/^\s*(`{3,}|~{3,})[^\n]*$/);
+    const heading = line.match(/^(#{1,6})\s+(.+)/);
+    const item = line.match(listItem);
+    if (fence) {
+      const code = [];
+      const close = new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
+      while (i < lines.length && !close.test(lines[i])) code.push(lines[i++]);
+      if (i < lines.length) i++;
+      const pre = el("pre");
+      pre.append(el("code", code.join("\n")));
+      target.append(pre);
+    } else if (followsTable(i - 1)) {
+      const table = el("table");
+      const header = el("thead");
+      const body = el("tbody");
+      const titles = cells(line);
+      const row = (values, tag) => {
+        const tr = el("tr");
+        for (const value of values) {
+          const cell = el(tag);
+          inlineMarkdown(cell, value);
+          tr.append(cell);
+        }
+        return tr;
+      };
+      header.append(row(titles, "th"));
+      i++;
+      while (i < lines.length && lines[i].includes("|") && cells(lines[i]).length === titles.length) {
+        body.append(row(cells(lines[i++]), "td"));
+      }
+      table.append(header, body);
+      const wrapper = el("div", "", "table-scroll");
+      wrapper.append(table);
+      target.append(wrapper);
+    } else if (heading) {
+      const title = el("h" + heading[1].length);
+      inlineMarkdown(title, heading[2]);
+      target.append(title);
+    } else if (item) {
+      const list = el(item[2] ? "ol" : "ul");
+      if (item[2]) list.start = Number(item[2]);
+      let current = item;
+      while (current && Boolean(current[2]) === Boolean(item[2])) {
+        const li = el("li");
+        inlineMarkdown(li, current[3]);
+        list.append(li);
+        current = lines[i]?.match(listItem);
+        if (current && Boolean(current[2]) === Boolean(item[2])) i++;
+      }
+      target.append(list);
+    } else if (line.trim()) {
+      const paragraph = [line];
+      while (lines[i]?.trim() && !/^\s*(?:`{3,}|~{3,}|#{1,6}\s)/.test(lines[i]) &&
+             !listItem.test(lines[i]) && !followsTable(i)) paragraph.push(lines[i++]);
+      const block = el("p");
+      inlineMarkdown(block, paragraph.join("\n"));
+      target.append(block);
     }
-    const close = part.search(/^\s*```/m);
-    const codeText = close < 0 ? part : part.slice(0, close);
-    const block = el("pre");
-    block.append(el("code", codeText));
-    target.append(block);
-    if (close >= 0) target.append(document.createTextNode(part.slice(close).replace(/^\s*```\s*/, "")));
   }
   return target;
 }
@@ -233,7 +307,8 @@ function turnNode(turn, latest) {
   const userMeta = el("div", "", "message-meta");
   userMeta.append(el("strong", "Vous"), el("time", time(turn.created)));
   user.append(userMeta);
-  if (turn.request.prompt.trim()) user.append(richText(turn.request.prompt));
+  const userPrompt = turn.request.user_prompt ?? turn.request.prompt;
+  if (userPrompt.trim()) user.append(richText(userPrompt));
   if (turn.attachments.length || turn.request.files.length) {
     const attachments = el("div", "", "attachments");
     for (const path of turn.request.files) attachments.append(attachmentChip(path));
@@ -260,8 +335,18 @@ function turnNode(turn, latest) {
   meta.append(el("strong", "AIEOS"), el("span", pairs([engines[route.engine], result.model || route.model])), status);
   assistant.append(meta);
   if (result.answer) assistant.append(richText(result.answer));
+  if (result.partial_answer) {
+    assistant.append(el("p", "Réponse partielle", "message-meta"), richText(result.partial_answer));
+  }
   if (result.reason) assistant.append(richText(result.reason));
   if (result.verification) assistant.append(el("p", result.verification, "message-meta"));
+  if (result.efficiency?.local_calls != null) {
+    const m = result.efficiency;
+    assistant.append(el("p", pairs([m.local_calls + " appels locaux", m.cloud_turns + " tours cloud",
+      m.deterministic_operations + " opérations Python", m.cache_hits + " réutilisations",
+      m.retries ? m.retries + " reprises" : "", m.local_failures ? m.local_failures + " échecs locaux" : ""]),
+    "message-meta"));
+  }
   if (turn.status === "approval_required") assistant.append(el("p", route.reason, "message-content"));
   if (turn.status === "waiting_quota" && result.quota?.retry_not_before_utc) {
     const retry = new Date(result.quota.retry_not_before_utc).toLocaleString("fr-FR");
@@ -269,6 +354,9 @@ function turnNode(turn, latest) {
   }
   if (["queued", "running"].includes(turn.status)) {
     assistant.append(el("p", turn.status === "queued" ? "La demande est dans la file d’exécution." : "La demande est en cours de traitement.", "message-content"));
+    const preview = el("div");
+    preview.dataset.preview = turn.id;
+    assistant.append(preview);
   }
   const actions = el("div", "", "message-actions");
   actions.append(button("Journal", () => {
@@ -278,8 +366,7 @@ function turnNode(turn, latest) {
   const link = nativeLink(turn.thread_id);
   if (link) actions.append(link);
   const delegation = latest && !active.has(turn.status) &&
-    result.tasks?.find(task => task.status === "needs_review" &&
-      (task.engine === "codex" || task.suggested_engine === "codex") &&
+    result.tasks?.find(task => task.status === "approval_required" && task.engine === "codex" &&
       task.depends_on.every(id => result.tasks.some(dep => dep.id === id && dep.analysis?.answer)));
   if (delegation) {
     actions.append(button("Préparer " + delegation.id + " dans Codex", () => {
@@ -287,13 +374,10 @@ function turnNode(turn, latest) {
         requestError(new Error("Envoyez votre brouillon ou ouvrez une demande vide avant de préparer cette sous-tâche."));
         return;
       }
-      const predecessors = result.tasks.filter(dep => delegation.depends_on.includes(dep.id));
-      const handoff = predecessors.map(dep => dep.id + "\n" + dep.analysis.answer).join("\n\n");
-      prompt.value = "Sous-tâche " + delegation.id + "\n" + delegation.goal + "\n\nCritère\n" +
-        delegation.acceptance + (handoff ? "\n\nRésultats locaux précédents\n" + handoff : "");
-      state.files = delegation.files;
+      prompt.value = "Autorise " + delegation.id + " du plan";
       $("mode").value = "codex";
       $("mode").dispatchEvent(new Event("change"));
+      $("advanced").open = true;
       drawAttachments();
       prompt.focus();
     }));
@@ -308,6 +392,36 @@ function turnNode(turn, latest) {
       loadModels().catch(requestError);
       drawAttachments();
       scheduleRecommendation();
+      prompt.focus();
+    }));
+  }
+  if (latest && ["needs_review", "interrupted"].includes(turn.status) &&
+      ["local", "python"].includes(route.engine) && turn.request.manifest) {
+    actions.append(button("Reprendre localement", async () => {
+      if (state.flight) return;
+      state.flight = true;
+      updateSend();
+      try {
+        await api("/api/turn", {id: uid(), conversation: state.id, retry_from: turn.id});
+        await updateConversation();
+      } catch (error) {
+        requestError(error);
+      } finally {
+        state.flight = false;
+        updateSend();
+      }
+    }));
+  }
+  if (latest && result.escalation_available) {
+    actions.append(button("Préparer une analyse Codex", () => {
+      if (prompt.value.trim() || state.files.length || state.uploads.length) return;
+      prompt.value = turn.request.prompt;
+      state.escalateFrom = turn.id;
+      state.files = [...turn.request.files];
+      $("mode").value = "codex";
+      $("mode").dispatchEvent(new Event("change"));
+      $("advanced").open = true;
+      drawAttachments();
       prompt.focus();
     }));
   }
@@ -386,10 +500,38 @@ async function readEvents() {
   const cursor = state.eventCursor;
   const response = await api("/api/events?turn=" + turn + "&after=" + cursor);
   if (turn !== state.eventTurn || cursor !== state.eventCursor) return;
-  $("event-list").append(...response.map(eventNode));
+  $("event-list").append(...response.filter(event => event.kind !== "Réponse partielle").map(eventNode));
   if (response.length) {
     $("journal-empty").hidden = true;
     state.eventCursor = response.at(-1).id;
+  }
+}
+
+async function readPreview(turn) {
+  if (!turn || !["queued", "running"].includes(turn.status)) return;
+  if (state.preview.id !== turn.id) state.preview = {id: turn.id, cursor: 0, items: new Map(), progress: ""};
+  const preview = state.preview;
+  const seq = state.selection;
+  const events = await api("/api/events?turn=" + turn.id + "&after=" + preview.cursor);
+  if (seq !== state.selection || preview !== state.preview) return;
+  for (const event of events) {
+    preview.cursor = event.id;
+    if (event.kind === "Réponse partielle") {
+      const data = event.data || {};
+      const item = data.item || event.detail;
+      const text = data.reset ? "" : data.text ?? ((preview.items.get(item) || "") + (data.delta || ""));
+      preview.items.set(item, text.slice(0, 256000));
+    } else if (["Lecture", "Moteur", "Sous-tâche", "Commande en cours", "Commande", "Tests indépendants",
+                "Fragments", "Compression", "Reprise locale", "Activité agent Codex"].includes(event.kind)) {
+      preview.progress = event.kind + " · " + event.detail;
+    }
+  }
+  const node = document.querySelector('[data-preview="' + turn.id + '"]');
+  if (node && (events.length || !node.childElementCount)) {
+    const nearBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 100;
+    node.replaceChildren(...[...preview.items.values()].filter(Boolean).map(richText));
+    if (preview.progress) node.append(el("p", preview.progress, "message-meta"));
+    if (nearBottom) jumpToLatest();
   }
 }
 
@@ -408,6 +550,7 @@ async function updateConversation() {
       drawConversation();
       if (titleChanged) await loadList();
     }
+    await readPreview(state.current?.turns.at(-1));
     await readEvents();
   } finally {
     if (selection === state.selection) state.updatePending = false;
@@ -577,7 +720,8 @@ function draft() {
   return {
     prompt: prompt.value, mode, model: $("model").value || null, effort: $("effort").value || null,
     files: state.files, tests: development ? names("tests") : [], includes: development ? names("includes") : [],
-    estimate: $("estimate").value, reserve: $("reserve").value || "10", resume_from: state.resumeFrom
+    estimate: $("estimate").value, reserve: $("reserve").value || "10", resume_from: state.resumeFrom,
+    escalate_from: mode === "codex" ? state.escalateFrom : null
   };
 }
 

@@ -6,6 +6,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -133,7 +134,7 @@ class LocalProvider:
                 raise ValueError('Local tool model required')
         self.diagnostics = []
         self.recovery_used = False
-    def chat(self, messages, tools, *, predict=None):
+    def payload(self, messages, tools, predict):
         if self.provider and not self.prepared:
             self.provider.prepare()
             self.prepared = True
@@ -148,6 +149,50 @@ class LocalProvider:
             payload.pop('think')
         if predict is not None:
             payload['options']['num_predict'] = predict
+        return payload
+
+    def stream_chat(self, messages, tools, *, predict, on_delta):
+        payload = self.payload(messages, tools, predict)
+        payload['stream'] = True
+        parts, calls = [], []
+        last, visible = {}, ''
+        updated = time.monotonic()
+        size = 0
+        def consume(value):
+            nonlocal last, visible, updated, size
+            if not isinstance(value, dict) or value.get('error'):
+                raise OSError('Ollama a interrompu le flux.')
+            last = value
+            message = value.get('message') or {}
+            chunk = message.get('content') or ''
+            if isinstance(chunk, str):
+                size += len(chunk)
+                if size > 256000:
+                    raise ValueError('Réponse Ollama hors limites.')
+                parts.append(chunk)
+            if isinstance(message.get('tool_calls'), list):
+                calls.extend(message['tool_calls'])
+            if value.get('done') or time.monotonic() - updated >= .2:
+                text = ''.join(parts)
+                # Wait for the closing tag when a model puts thinking in content.
+                if text.lstrip() in ('<', '<t', '<th', '<thi', '<thin', '<think') or (
+                        text.lstrip().startswith('<think>') and '</think>' not in text):
+                    return
+                public = assistant_text(self.model, {'content':text})
+                if public.startswith(visible) and public != visible:
+                    on_delta(public[len(visible):])
+                    visible = public
+                updated = time.monotonic()
+        try:
+            request('/api/chat', payload, on_event=consume)
+        except (OSError, ValueError):
+            if not parts:
+                raise
+            last = {**last, 'done':False, 'done_reason':'stream_error'}
+        return {**last, 'message': {'content':''.join(parts), 'tool_calls':calls}}
+
+    def chat(self, messages, tools, *, predict=None):
+        payload = self.payload(messages, tools, predict)
         response = request("/api/chat", payload)
         meta = response_meta(response)
         self.diagnostics.append({"mode": "recovery_mode" if self.recovery_used else "normal", **meta})

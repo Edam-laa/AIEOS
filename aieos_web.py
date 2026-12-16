@@ -19,7 +19,7 @@ import aieos_dashboard as core
 import aieos_models as models
 from aieos_attachments import IMAGES, PRIVATE_DIRS, project_files
 from aieos_conversations import Conversations, DATABASE
-from aieos_orchestrator import EDIT, Orchestrator, inferred_tests, named_context, recommend, token_estimate
+from aieos_orchestrator import EDIT, Orchestrator, inferred_tests, named_context, recommend, scope_limits, token_estimate
 from aieos_timeline import timeline
 
 ROOT=Path(__file__).resolve().parent
@@ -252,10 +252,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.sessions.authorize(b['id'],cancel=not b['approved'])
                 d={'updated':True}
             elif self.path=='/api/recommend':
-                catalog = self.server.models(local=True,codex=b.get('mode', 'auto') in ('auto','codex','coding'))
+                mode = b.get('mode', 'auto')
+                catalog = self.server.models(local=True, codex=not scope_limits(b.get('prompt') or '')[0] and (
+                    mode in ('codex','coding') or (mode == 'auto' and bool(b.get('estimate')))))
                 attachments = b.get('attachments', [])
                 previews = [(n,'',IMAGES.get(Path(n).suffix.lower()),None) for n in attachments]
                 if b.get('project') and not b.get('files') and b.get('mode', 'auto') in ('auto', 'local'):
+                    b['inferred_context'] = True
                     b['files'] = named_context(project_root(b['project']), b.get('prompt', ''))
                     if b.get('mode', 'auto') == 'auto' and EDIT.search(b.get('prompt', '')):
                         b['tests'] = list(dict.fromkeys((b.get('tests') or []) + [name for name in b['files']

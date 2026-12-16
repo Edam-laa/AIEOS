@@ -2,6 +2,7 @@
 import base64
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -296,6 +297,111 @@ class ConversationsTest(unittest.TestCase):
         self.assertNotIn('test_module.py',request['files'])
         self.assertIn('test_module.py',request['tests'])
 
+    def test_architecture_context_honors_git_ignore_and_cloud_prohibition(self):
+        from aieos_orchestrator import named_context, request_for
+        git_env = {k:v for k,v in os.environ.items() if not k.upper().startswith('GIT_')}
+        subprocess.run(['git','-c','init.templateDir=','init','-q'], cwd=self.root, env=git_env, check=True)
+        (self.root/'.gitignore').write_text('codex_*.json\nignored/\n', encoding='utf-8')
+        for name in ('codex_probe_old.json', 'codex_run_old.json'):
+            (self.root/name).write_text('{"architecture": "orchestrator graph planner"}', encoding='utf-8')
+        subprocess.run(['git','add','-f','--','codex_run_old.json'], cwd=self.root, env=git_env, check=True)
+        (self.root/'ignored').mkdir()
+        (self.root/'ignored'/'architecture.py').write_text('import graph', encoding='utf-8')
+        for name in ('aieos_orchestrator.py', 'aieos_graph.py', 'aieos_planner.py'):
+            (self.root/name).write_text('import module\ndef build(): pass\n', encoding='utf-8')
+        prompt = 'Analyse l’architecture AIEOS sans aucun appel cloud et sans modifier les fichiers.'
+        names = named_context(self.root, prompt + ' Regarde codex_run_old.json.')
+        self.assertTrue({'aieos_orchestrator.py','aieos_graph.py','aieos_planner.py'} <= set(names))
+        self.assertFalse(any('codex_' in path or 'ignored/' in path for path in names))
+        req = request_for(self.root, {'prompt':prompt,'estimate':5}, self.discovery(), [])
+        self.assertEqual(req['route']['engine'],'python')
+        req = request_for(self.root, {'prompt':prompt + ' Évalue les risques.','estimate':5}, self.discovery(), [])
+        self.assertEqual(req['route']['engine'],'local')
+        with self.assertRaisesRegex(ValueError, 'incompatible'):
+            request_for(self.root, {'prompt':prompt,'estimate':5,'mode':'codex'}, self.discovery(), [])
+
+    def test_incomplete_ollama_preserves_partial_and_retries_only_once(self):
+        from aieos_orchestrator import IncompleteLocal, LocalContext
+        events, budgets = [], []
+        class Truncated:
+            def chat(self, messages, tools, *, predict):
+                budgets.append(predict)
+                return {'done':True,'done_reason':'length','eval_count':predict,
+                        'message':{'content':'Début utile','thinking':'privé'}}
+        context = LocalContext(self.discovery()['local'][0], None, lambda *a, **k: Truncated(),
+                               lambda *event: events.append(event), 4096)
+        with self.assertRaisesRegex(IncompleteLocal, 'limite de génération') as error:
+            context.call('Analyse', public=True)
+        self.assertEqual(error.exception.partial, 'Début utile')
+        self.assertEqual(len(budgets), 2)
+        self.assertGreater(budgets[1], budgets[0])
+        self.assertNotIn('privé', str(events))
+        self.assertEqual([e[0] for e in events].count('Reprise locale'), 1)
+
+    def test_architecture_and_literal_search_use_observed_python_results(self):
+        (self.root/'orchestrator.py').write_text('import planner\ndef run(): pass\n', encoding='utf-8')
+        (self.root/'planner.py').write_text('def plan(): pass\n', encoding='utf-8')
+        with self.running():
+            conv = self.conversation()
+            self.turn(conv, 'Analyse l’architecture et les imports sans appel cloud.')
+            architecture = self.wait_for(conv, 'completed')['result']
+            self.assertTrue(architecture['quality']['structure_verified'])
+            self.assertIn('`planner.py` (L1)',architecture['answer'])
+            self.turn(conv, 'Cherche "import planner"', files=['orchestrator.py'])
+            search = self.wait_for(conv, 'completed')['result']
+            self.assertEqual(search['quality']['matches'], 1)
+            self.assertIn('orchestrator.py:L1', search['answer'])
+            self.assertFalse(self.calls)
+            self.assertFalse(self.cloud_calls)
+
+    def test_architecture_keeps_verified_structure_if_ollama_cites_unknown_file(self):
+        (self.root/'orchestrator.py').write_text('import planner\ndef run(): pass\n', encoding='utf-8')
+        (self.root/'planner.py').write_text('def plan(): pass\n', encoding='utf-8')
+        class BadCitation:
+            def chat(self, messages, tools, *, predict):
+                return {'done':True,'done_reason':'stop','eval_count':12,
+                        'message':{'content':'Le système passe par invented.py.'}}
+        with self.running():
+            self.server.orchestrator.provider = lambda *a, **k: BadCitation()
+            conv = self.conversation()
+            self.turn(conv, 'Évalue les risques de cette architecture sans aucun appel cloud.', estimate=5)
+            result = self.wait_for(conv, 'needs_review')['result']
+            self.assertTrue(result['quality']['structure_verified'])
+            self.assertIn('`planner.py` (L1)',result['answer'])
+            self.assertNotIn('invented.py',result['answer'])
+            self.assertFalse(result['escalation_available'])
+            self.assertFalse(self.cloud_calls)
+
+    def test_retry_rejects_changed_sources_and_reuses_fragments(self):
+        original = 'Résumé des faits pertinents'
+        path = self.root/'module.py'
+        path.write_text('answer = 42\n' * 400, encoding='utf-8')
+        with self.running():
+            server = self.server.orchestrator
+            generated = []
+            class Partial:
+                def chat(self, messages, tools, *, predict):
+                    value = messages[-1]['content']
+                    generated.append(value)
+                    failed = 'Documents de référence' not in value and 'Notes des sources' in value
+                    return {'done':True,'done_reason':'length' if failed else 'stop',
+                            'eval_count':12,'message':{'content':'Résultat partiel utile'}}
+            server.provider = lambda *a, **k: Partial()
+            conv = self.conversation()
+            turn = self.turn(conv, original, files=['module.py'])
+            self.wait_for(conv, 'needs_review')
+            self.assertTrue(any('Objectif d’analyse' in value for value in generated))
+            generated.clear()
+            resumed = self.turn(conv, '', retry_from=turn)
+            row = self.wait_for(conv, 'needs_review')
+            self.assertEqual(row['id'], resumed)
+            self.assertGreater(row['result']['efficiency']['cache_hits'], 0)
+            self.assertFalse(any('Objectif d’analyse' in value for value in generated))
+            path.write_text('answer = 0\n',encoding='utf-8')
+            with self.assertRaises(HTTPError):
+                self.turn(conv,'',retry_from=resumed)
+            self.assertEqual(self.cloud_calls, [])
+
     def test_plan_python_codex_local_handoff_requires_approval(self):
         def plan(*_args, **_kwargs):
             return {'tasks': [
@@ -409,8 +515,11 @@ class ConversationsTest(unittest.TestCase):
         store.submit(conv, ident, req, [])
         store.authorize(ident)
         self.assertEqual(store.claim()['id'], ident)
+        store.event(ident, 'Réponse partielle', 'Codex', {'item':'partial', 'delta':'Texte reçu'})
         with self.running():
-            self.assertEqual(self.wait_for(conv, 'interrupted')['id'], ident)
+            row = self.wait_for(conv, 'interrupted')
+            self.assertEqual(row['id'], ident)
+            self.assertEqual(row['result']['partial_answer'], 'Texte reçu')
             self.assertEqual(self.cloud_calls, [])
 
     def test_coding_turn_runs_independent_tests_and_preserves_original(self):
@@ -506,9 +615,13 @@ class DocumentTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = str(Path(folder).resolve())
             notifications = iter([
-                {'method':'item/completed','params':{'threadId':THREAD,'item':{'type':'agentMessage','text':'OK'}}},
+                {'method':'item/agentMessage/delta','params':{'threadId':THREAD,'turnId':'other','itemId':'j','delta':'Autre tour'}},
+                {'method':'item/reasoning/textDelta','params':{'threadId':THREAD,'turnId':'x','delta':'Interne'}},
+                {'method':'item/agentMessage/delta','params':{'threadId':THREAD,'turnId':'x','itemId':'j','delta':'O'}},
+                {'method':'item/completed','params':{'threadId':THREAD,'turnId':'x',
+                                                    'item':{'type':'agentMessage','id':'j','text':'OK'}}},
                 {'method':'thread/tokenUsage/updated','params':{'threadId':THREAD,'tokenUsage':{'last':{'inputTokens':7}}}},
-                {'method':'turn/completed','params':{'threadId':THREAD,'turn':{'status':'completed'}}},
+                {'method':'turn/completed','params':{'threadId':THREAD,'turn':{'id':'x','status':'completed'}}},
             ])
 
             def response(ident, notify=None):
@@ -517,7 +630,7 @@ class DocumentTest(unittest.TestCase):
                 if ident == 2:
                     return dict(cwd=root, thread={'id':THREAD}, sandbox={'type':'readOnly'},
                                 approvalPolicy='never', modelProvider='openai',instructionSources=[])
-                return {'turn':{'status':'inProgress'}}
+                return {'turn':{'id':'x','status':'inProgress'}}
 
             @contextmanager
             def simulated(*args, **options):
@@ -536,6 +649,10 @@ class DocumentTest(unittest.TestCase):
                 self.assertEqual(sent[-1]['params']['input'][0]['text'], 'Données approuvées')
                 self.assertEqual(result['usage']['input_tokens'], 7)
                 self.assertEqual(result['answer'], 'OK')
+                public = [json.loads(data) for kind, data in events if kind == 'codex_line']
+                self.assertIn({'type':'item.agent_message.delta','item_id':'j','delta':'O'}, public)
+                self.assertNotIn('Autre tour', str(public))
+                self.assertNotIn('Interne', str(public))
                 sent.clear()
                 config['mcp_servers'] = {'unexpected': {'enabled':True}}
                 refusal = text_session(sys.executable,root,'Données approuvées','demo','low',[],None,
