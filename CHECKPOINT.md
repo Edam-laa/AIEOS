@@ -1,5 +1,24 @@
 # Checkpoint technique AIEOS
 
+## Correction du routage conversationnel
+
+Base `fa579259138953ec04f8134c01e61b72b32113a3`. Le correctif local `AIEOS_conversation_fix.patch` traitait quelques formulations exactes, tandis que l’aperçu web lançait encore la recherche de fichiers. L’intention est maintenant évaluée avant la sélection. L’aperçu travaille sur le message et les fichiers déjà sélectionnés. La recherche dans le dépôt commence à l’envoi si la demande en a besoin.
+
+- Les salutations et les questions sur les capacités utilisent une réponse directe. Les questions générales utilisent normalement un seul appel Ollama, avec un extrait récent de la conversation et aucun fichier du projet. Une suite ambiguë à une mission de projet peut utiliser une décision Ollama supplémentaire bornée à 32 tokens de sortie. Ce contrôle reçoit le message, un extrait de la demande précédente et les noms de sources. Une décision incertaine reste en conversation.
+- Les recherches de fonctions Python donnent les noms et lignes observés dans l’arbre syntaxique. Une demande de correction sur copie exige une cible et des tests. Si l’utilisateur évoque une architecture complexe sans préciser laquelle, AIEOS demande le périmètre. Une analyse de projet complexe peut préparer Codex, avec le budget, le périmètre et les résultats pertinents présentés avant l’autorisation. Les sources déjà sélectionnées restent soumises au contrôle d’empreinte.
+
+| Validation | Résultat observé |
+| --- | --- |
+| Suite de non-régression | 167 tests hors ligne. Couverture du routage général, de l’aperçu sans lecture ni inférence, des fonctions du projet, de la correction sur copie et de l’autorisation Codex simulée. |
+| Deux formulations sur les capacités | Réponse directe, aucun fichier sélectionné, zéro appel modèle. |
+| Nemotron 3 Nano local | Définition du machine learning, distinction RAG et fine-tuning, puis application de cette distinction à des sujets de cours. Un appel par tour, aucun fichier du projet et respectivement 6, 7 et 6 fragments publics émis. |
+| Navigateur intégré | Réponse d’accueil immédiate et début de la réponse Ollama affiché avant la fin du tour. Les deux réponses sont revenues après rechargement. |
+| Recherche de fonctions sur le dépôt réel | Python a retrouvé des déclarations de routage avec leurs lignes, sans appel modèle. |
+
+Les limites de l’inférence de contexte restent explicites. Un message de projet sans cible identifiable peut demander une précision, et la recherche déterministe de fonctions couvre les sources Python. La validation n’a déclenché aucune inférence cloud.
+
+## Stabilisation du 16 décembre 2026
+
 Stabilisation du 16 décembre 2026 à partir de `3fb26cf1f7b845bdd6f38b995db75caf9a68e57a`, branche `review/conversational-mvp`.
 
 ## Stabilisation des agents

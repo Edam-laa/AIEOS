@@ -17,9 +17,9 @@ from urllib.parse import urlsplit, parse_qs, quote
 
 import aieos_dashboard as core
 import aieos_models as models
-from aieos_attachments import IMAGES, PRIVATE_DIRS, project_files
+from aieos_attachments import IMAGES, PRIVATE_DIRS
 from aieos_conversations import Conversations, DATABASE
-from aieos_orchestrator import EDIT, Orchestrator, inferred_tests, named_context, recommend, scope_limits, token_estimate
+from aieos_orchestrator import Orchestrator, intent_for, recommend, scope_limits, token_estimate
 from aieos_timeline import timeline
 
 ROOT=Path(__file__).resolve().parent
@@ -253,24 +253,18 @@ class Handler(BaseHTTPRequestHandler):
                 d={'updated':True}
             elif self.path=='/api/recommend':
                 mode = b.get('mode', 'auto')
-                catalog = self.server.models(local=True, codex=not scope_limits(b.get('prompt') or '')[0] and (
-                    mode in ('codex','coding') or (mode == 'auto' and bool(b.get('estimate')))))
+                prompt = b.get('prompt', '')
+                if not isinstance(prompt, str):
+                    raise ValueError('Message invalide.')
                 attachments = b.get('attachments', [])
                 previews = [(n,'',IMAGES.get(Path(n).suffix.lower()),None) for n in attachments]
-                if b.get('project') and not b.get('files') and b.get('mode', 'auto') in ('auto', 'local'):
-                    b['inferred_context'] = True
-                    b['files'] = named_context(project_root(b['project']), b.get('prompt', ''))
-                    if b.get('mode', 'auto') == 'auto' and EDIT.search(b.get('prompt', '')):
-                        b['tests'] = list(dict.fromkeys((b.get('tests') or []) + [name for name in b['files']
-                                           if Path(name).name.startswith('test_') or Path(name).stem.endswith('_test')]))
-                        b['files'] = [name for name in b['files'] if name not in b['tests']]
-                if (b.get('project') and b.get('mode', 'auto') == 'auto' and b.get('estimate')
-                        and not b.get('tests') and b.get('files')):
-                    b['tests'] = inferred_tests(project_root(b['project']), b['files'])
-                if b.get('project') and b.get('files'):
-                    b['source_bytes'] = sum(path.stat().st_size for path in
-                                            project_files(project_root(b['project']), b['files']).files.values())
-                d={**recommend(b,catalog,previews),'tokens':token_estimate(b.get('prompt',''))}
+                intent = intent_for(b, previews)
+                catalog = self.server.models(local=True, codex=not scope_limits(prompt)[0] and mode in ('codex','coding'))
+                route = recommend({**b,'intent':intent},catalog,previews)
+                if mode == 'auto' and intent in ('project','complex','local_edit','project_search','deterministic') and not b.get('files'):
+                    if route['engine'] == 'local':
+                        route['reason'] = 'Le moteur sera choisi à l’envoi selon les sources nécessaires.'
+                d={**route,'intent':intent,'tokens':token_estimate(prompt)}
             elif self.path=='/api/run':
                 if b.get('mode') in ('codex','coding'):
                     raise ValueError('Autorisez les missions Codex depuis la conversation.')

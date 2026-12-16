@@ -286,6 +286,114 @@ class ConversationsTest(unittest.TestCase):
                                     'files':['README.md','module.py'], 'source_bytes':30000,
                                     'estimate':5}, self.discovery())['engine'], 'codex')
 
+    def test_direct_conversation_avoids_project_scan_and_models(self):
+        from aieos_orchestrator import Orchestrator, intent_for, request_for
+        prompts = [
+            ('Bonjour', 'greeting'),
+            ('Bonjour, que peux-tu faire pour moi ?', 'capabilities'),
+            ('Salut, présente-moi tes capacités.', 'capabilities'),
+            ("Bonjour, explique-moi brièvement ce que tu peux faire sur mon ordinateur et comment tu peux m'aider dans mes projets d'ingénierie IA.", 'capabilities'),
+            ('Quelles sont tes capacités ?', 'capabilities'),
+            ('What can you do?', 'capabilities'),
+            ('What are your capabilities?', 'capabilities'),
+        ]
+        for prompt, operation in prompts:
+            with self.subTest(prompt=prompt), patch('aieos_orchestrator.named_context', side_effect=AssertionError('unnecessary scan')):
+                req = request_for(self.root, {'prompt':prompt}, self.discovery(), [])
+                self.assertEqual(req['files'], [])
+                self.assertEqual(req['route']['engine'], 'python')
+                self.assertEqual(req['route']['operation'], operation)
+                result = Orchestrator.deterministic(None, {'request':req}, {}, [], None)
+                self.assertEqual(result['status'], 'completed')
+                self.assertTrue(result['answer'])
+        self.assertEqual(intent_for({'prompt':'Bonjour, corrige module.py'}, []), 'project')
+        self.assertEqual(intent_for({'prompt':'Que peux-tu faire ? Puis modifie module.py'}, []), 'project')
+        req = request_for(self.root, {'prompt':'Bonjour', 'files':['module.py']}, self.discovery(), [])
+        self.assertEqual(req['route']['engine'], 'local')
+        req = request_for(self.root, {'prompt':'Bonjour', 'mode':'local'}, self.discovery(), [])
+        self.assertEqual(req['route']['engine'], 'local')
+
+    def test_general_questions_and_preview_never_read_project_files(self):
+        def forbidden(*args, **kwargs):
+            self.fail('A general question opened the repository')
+        with (self.running(), patch('aieos_orchestrator.named_context', side_effect=forbidden),
+              patch('aieos_orchestrator.snapshot', side_effect=forbidden)):
+            conv = self.conversation()
+            cases = ('Explique-moi le machine learning.', 'Quelle est la différence entre RAG et fine-tuning ?',
+                     'Comment organiser un projet Python ?', 'Compare apprentissage supervisé et non supervisé.',
+                     'Explique les différences entre l’architecture RAG et le fine-tuning.',
+                     'Explique les dépendances dans un projet Python.')
+            for prompt in cases:
+                with self.subTest(prompt=prompt):
+                    calls = len(self.calls)
+                    self.api('recommend', {'prompt':prompt,'project':'Démo'})
+                    self.assertEqual(len(self.calls), calls)
+                    turn = self.turn(conv, prompt)
+                    row = self.wait_for(conv, 'completed')
+                    self.assertEqual(row['id'],turn)
+                    self.assertEqual(row['request']['files'],[])
+                    self.assertEqual(row['result']['efficiency']['local_calls'],1)
+                    self.assertEqual(len(self.calls), calls + 1)
+                    self.assertFalse(any(e['kind'] == 'Lecture' for e in self.api('events?turn=' + turn)))
+            self.assertFalse(self.cloud_calls)
+
+    def test_scope_routes_search_file_edit_and_complex_codex(self):
+        graph = self.root / 'aieos_graph.py'
+        graph.write_text('def route_task():\n    return "local"\n', encoding='utf-8')
+        (self.root/'test_graph.py').write_text('from aieos_graph import route_task\n', encoding='utf-8')
+        with self.running():
+            conv = self.conversation()
+            self.turn(conv, 'Recherche les fonctions responsables du routage dans mon projet.')
+            row = self.wait_for(conv,'completed')
+            self.assertEqual(row['request']['route']['operation'],'symbols')
+            self.assertIn('route_task',row['result']['answer'])
+            self.assertEqual(row['result']['efficiency']['local_calls'],0)
+            self.turn(conv, 'Explique le rôle de aieos_graph.py.')
+            row = self.wait_for(conv, 'completed')
+            self.assertEqual(row['request']['files'],[graph.name])
+            self.turn(conv, 'Corrige un bug simple sur une copie protégée.')
+            row = self.wait_for(conv, 'completed')
+            self.assertEqual(row['request']['route']['operation'],'clarify_edit')
+            from aieos_orchestrator import request_for
+            req = request_for(self.root, {'prompt':'Peux-tu corriger aieos_graph.py sur une copie protégée ?'},
+                              self.discovery(),[])
+            self.assertEqual(req['route']['engine'],'local_edit')
+            self.assertEqual(req['tests'],['test_graph.py'])
+            self.turn(conv, 'Analyse une architecture complexe.')
+            row = self.wait_for(conv,'completed')
+            self.assertEqual(row['request']['route']['operation'],'clarify_project')
+            codex = self.turn(conv, 'Analyse l’architecture complexe de ce projet en reprenant le résultat précédent.',
+                              files=[graph.name], estimate=5)
+            row = self.wait_for(conv,'approval_required')
+            self.assertEqual(row['request']['route']['engine'],'codex')
+            self.assertIn('Résultat précédent à vérifier',row['request']['prompt'])
+            self.assertEqual(self.cloud_calls,[])
+            self.api('authorize', {'id':codex,'approved':True})
+            row = self.wait_for(conv,'completed')
+            self.assertEqual(row['thread_id'],THREAD)
+
+    def test_followup_intent_uses_one_bounded_probe_before_reading_scope(self):
+        called = []
+        class FollowupProvider(FakeProvider):
+            def chat(self, messages, tools, **kwargs):
+                if messages[0]['content'].startswith('Classify the message.'):
+                    called.append(kwargs['predict'])
+                    self_outer.assertNotIn('answer = 42', messages[-1]['content'])
+                    return {'done':True,'done_reason':'stop','eval_count':1,'message':{'content':'PROJECT'}}
+                return super().chat(messages, tools, **kwargs)
+        self_outer = self
+        with self.running():
+            self.server.orchestrator.provider = lambda *a, **k: FollowupProvider(self.calls,self.gate,*a,**k)
+            conv = self.conversation()
+            self.turn(conv,'Explique module.py.')
+            self.wait_for(conv,'completed')
+            self.turn(conv,'Et le point d’entrée ?')
+            row = self.wait_for(conv,'completed')
+            self.assertEqual(row['request']['intent'],'project')
+            self.assertEqual(row['request']['files'],['module.py'])
+            self.assertEqual(called,[32])
+            self.assertEqual(row['result']['efficiency']['local_calls'],2)
+
     def test_auto_edit_keeps_inferred_tests_out_of_editable_files(self):
         from aieos_orchestrator import request_for
         (self.root/'test_module.py').write_text('from module import answer\n',encoding='utf-8')
