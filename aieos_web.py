@@ -14,10 +14,11 @@ import unittest
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs, quote
+from zipfile import BadZipFile
 
 import aieos_dashboard as core
 import aieos_models as models
-from aieos_attachments import IMAGES, PRIVATE_DIRS
+from aieos_attachments import IMAGES, PRIVATE_DIRS, extract, read_uploads
 from aieos_conversations import Conversations, DATABASE
 from aieos_orchestrator import Orchestrator, intent_for, recommend, scope_limits, token_estimate
 from aieos_timeline import timeline
@@ -198,13 +199,18 @@ class Handler(BaseHTTPRequestHandler):
                 d=self.server.models(local=get('provider') != 'codex', codex=get('provider') != 'local',
                                      refresh=get('refresh') == '1')
             elif u.path=='/api/conversations':
-                d=self.server.sessions.list()
+                d=self.server.sessions.list(get('q') or '')
             elif u.path=='/api/conversation':
                 c=self.server.sessions.conversation(get('id'))
                 d={'id':c['id'], 'project':c['project'], 'title':c['title'],
                    'turns':self.server.sessions.turns(c['id'])}
+                if d['turns']:
+                    latest=d['turns'][-1]
+                    latest['interrupt_state']=self.server.orchestrator.interrupt_state(latest['id'])
             elif u.path=='/api/latest':
                 d=self.server.sessions.latest(get('conversation'))
+                if d:
+                    d['interrupt_state']=self.server.orchestrator.interrupt_state(d['id'])
             elif u.path=='/api/events':
                 turn=get('turn')
                 self.server.sessions.turn(turn)
@@ -238,18 +244,37 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(b,dict):raise ValueError('Objet JSON requis')
             s=self.server.state
             if self.path=='/api/preview': d=core.context_preview(project_root(b['project']),b['files'])
+            elif self.path=='/api/attachment/preview':
+                name, _, mime, raw = read_uploads([b['attachment']])[0]
+                if mime:
+                    raise ValueError('Utilisez l’aperçu d’image du navigateur.')
+                try:
+                    d={'text':extract(name,raw)}
+                except (BadZipFile, KeyError, SyntaxError, OSError, subprocess.TimeoutExpired) as exc:
+                    raise ValueError('Le document ne fournit pas d’aperçu lisible.') from exc
             elif self.path=='/api/project':
                 with self.server.project_lock:
                     if s.snapshot()['busy']:raise ValueError('Mission active')
                     d=core.register_project(b['name'],b['path'])
             elif self.path=='/api/conversation':
                 d={'id': self.server.sessions.create(b['project'], project_root(b['project']))}
+            elif self.path=='/api/conversation/rename':
+                self.server.sessions.rename(b['id'], b['title'])
+                d={'updated':True}
+            elif self.path=='/api/conversation/delete':
+                if b.get('confirmed') is not True:
+                    raise ValueError('Confirmez la suppression de la conversation.')
+                self.server.sessions.delete(b['id'])
+                d={'deleted':True}
             elif self.path=='/api/turn':
                 d={'id': self.server.orchestrator.submit(b['conversation'], b)}
+            elif self.path=='/api/stop':
+                self.server.orchestrator.interrupt_turn(b['id'])
+                d={'updated':True}
             elif self.path=='/api/authorize':
                 if not isinstance(b.get('approved'),bool):
                     raise ValueError('Décision explicite requise.')
-                self.server.sessions.authorize(b['id'],cancel=not b['approved'])
+                self.server.sessions.authorize(b['id'],cancel=not b['approved'],open_native=b.get('open_native') is True)
                 d={'updated':True}
             elif self.path=='/api/recommend':
                 mode = b.get('mode', 'auto')

@@ -19,6 +19,7 @@
       </div>
       <button class="new-thread" id="new-thread" type="button"><span aria-hidden="true">＋</span> Nouvelle conversation</button>
       <h2 class="sidebar-label">Conversations</h2>
+      <input id="thread-search" type="search" aria-label="Rechercher dans les conversations" placeholder="Rechercher…" maxlength="160">
       <nav id="threads" aria-label="Conversations"></nav>
       <footer class="sidebar-foot">
         <button id="history" type="button"><span aria-hidden="true">◷</span> Rapports de missions</button>
@@ -30,6 +31,7 @@
         <button class="icon-button sidebar-toggle" id="toggle-sidebar" type="button" aria-label="Afficher les conversations" aria-expanded="false">☰</button>
         <div class="breadcrumb"><span id="current-project"></span><span aria-hidden="true">/</span><span id="current-title">Nouvelle conversation</span></div>
         <div class="top-actions">
+          <button class="secondary-button" id="manage-thread" type="button" hidden>Gérer</button>
           <a class="secondary-button" id="top-codex" hidden>Ouvrir dans Codex <span aria-hidden="true">↗</span></a>
           <button class="secondary-button journal-toggle" id="toggle-journal" type="button" aria-controls="journal" aria-expanded="false">
             <span aria-hidden="true">≡</span> Journal
@@ -84,6 +86,7 @@
                 </div>
                 <button id="refresh-models" type="button" class="secondary-button">Actualiser les moteurs</button>
                 <p id="model-status" class="muted" role="status"></p>
+                <p id="model-capabilities" class="muted"></p>
               </details>
             </form>
             <div id="recommendation" class="recommendation" aria-live="polite"><span class="activity-dot"></span> Exécution locale par défaut</div>

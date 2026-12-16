@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import threading
+import unicodedata
 import uuid
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -14,6 +15,11 @@ DATABASE = ROOT / 'aieos_conversations.sqlite3'
 
 def encode(value):
     return json.dumps(value, ensure_ascii=True, allow_nan=False)
+
+
+def fold(value):
+    return ''.join(c for c in unicodedata.normalize('NFKD', (value or '').casefold())
+                   if not unicodedata.combining(c))
 
 
 def turn_view(row):
@@ -95,10 +101,46 @@ class Conversations:
                        (ident, project, str(root), 'Nouvelle conversation', stamp, stamp))
         return ident
 
-    def list(self):
+    def list(self, query=''):
         with self.db() as db:
+            if query.strip():
+                db.create_function('fold', 1, fold, deterministic=True)
+                needle = fold(query.strip()[:160])
+                return [dict(r) for r in db.execute("""
+                    SELECT id,project,title,updated FROM conversations c
+                    WHERE instr(fold(title),?) OR EXISTS (
+                        SELECT 1 FROM turns t WHERE t.conversation=c.id
+                        AND instr(fold(coalesce(json_extract(t.request,'$.user_prompt'),
+                                               json_extract(t.request,'$.prompt'))),?)
+                    ) ORDER BY updated DESC""", (needle, needle))]
             return [dict(r) for r in db.execute(
                 'SELECT id,project,title,updated FROM conversations ORDER BY updated DESC')]
+
+    def rename(self, ident, title):
+        if not isinstance(title, str) or not 1 <= len(title.strip()) <= 120:
+            raise ValueError('Saisissez un titre de 1 à 120 caractères.')
+        with self.db() as db:
+            if not db.execute('UPDATE conversations SET title=? WHERE id=?', (title.strip(), ident)).rowcount:
+                raise ValueError('Conversation introuvable.')
+
+    def delete(self, ident):
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM turns WHERE conversation=? AND status IN "
+                          "('queued','running','approval_required','waiting_quota')", (ident,)).fetchone():
+                raise ValueError('Terminez ou annulez la mission avant de supprimer la conversation.')
+            args = (ident,)
+            digests = [r[0] for r in db.execute('SELECT DISTINCT digest FROM attachments '
+                                               'WHERE turn IN (SELECT id FROM turns WHERE conversation=?)', args)]
+            db.execute('DELETE FROM events WHERE turn IN (SELECT id FROM turns WHERE conversation=?)', args)
+            db.execute('DELETE FROM attachments WHERE turn IN (SELECT id FROM turns WHERE conversation=?)', args)
+            db.execute('DELETE FROM cache WHERE conversation=?', args)
+            db.execute('DELETE FROM turns WHERE conversation=?', args)
+            if not db.execute('DELETE FROM conversations WHERE id=?', args).rowcount:
+                raise ValueError('Conversation introuvable.')
+            db.executemany('DELETE FROM blobs WHERE digest=? AND NOT EXISTS '
+                           '(SELECT 1 FROM attachments WHERE attachments.digest=blobs.digest)', [(d,) for d in digests])
+        self.notify()
 
     def conversation(self, ident):
         with self.db() as db:
@@ -137,11 +179,13 @@ class Conversations:
         status = 'approval_required' if request['route']['engine'] in ('codex', 'coding') else 'queued'
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM conversations WHERE id=?', (conversation,)).fetchone():
+                raise ValueError('Conversation introuvable.')
             previous = db.execute('SELECT conversation,request FROM turns WHERE id=?', (ident,)).fetchone()
             if previous:
                 stored = json.loads(previous['request'])
                 fields = ('prompt', 'mode', 'model', 'effort', 'files', 'tests', 'includes', 'estimate',
-                          'reserve', 'resume_from', 'retry_from', 'escalate_from', 'delegation')
+                          'reserve', 'resume_from', 'retry_from', 'regenerate_from', 'edited_from', 'escalate_from', 'delegation')
                 if previous['conversation'] == conversation and all(stored.get(k) == request.get(k) for k in fields):
                     digests = [(r['name'], r['digest']) for r in db.execute(
                         'SELECT name,digest FROM attachments WHERE turn=? ORDER BY rowid', (ident,))]
@@ -158,8 +202,8 @@ class Conversations:
                 db.execute('INSERT OR IGNORE INTO blobs(digest,data) VALUES (?,?)', (digest, raw))
                 db.execute('INSERT INTO attachments VALUES (?,?,?,?,?,?)',
                            (uuid.uuid4().hex, ident, name, digest, mime, len(raw)))
-            original = request['prompt'].strip()
-            label = ' '.join(original.split())[:72] if original else uploads[0][0]
+            original = request.get('user_prompt', request['prompt']).strip()
+            label = ' '.join(original.split())[:72] if original else uploads[0][0] if uploads else 'Pièces jointes'
             db.execute("UPDATE conversations SET title=CASE WHEN title='Nouvelle conversation' THEN ? ELSE title END,"
                        'updated=? WHERE id=?', (label, stamp, conversation))
             self.record(db, ident, 'Routage', request['route']['reason'], request['route'])
@@ -213,7 +257,7 @@ class Conversations:
             self.record(db, turn, 'Session Codex', ident, {'thread_id': ident})
         self.notify()
 
-    def authorize(self, turn, cancel=False):
+    def authorize(self, turn, cancel=False, open_native=False):
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             status = 'cancelled' if cancel else 'queued'
@@ -222,8 +266,20 @@ class Conversations:
                               (status, int(not cancel), now(), turn)).rowcount
             if not rows:
                 raise ValueError('Cette demande ne peut plus être autorisée ou annulée.')
+            if not cancel:
+                db.execute("UPDATE turns SET request=json_set(request,'$.open_native',?) WHERE id=?",
+                           (int(open_native), turn))
             self.record(db, turn, 'Autorisation', 'Annulée' if cancel else 'Accordée pour cette demande')
         self.notify()
+
+    def cancel_queued(self, turn):
+        with self.db() as db:
+            if not db.execute("UPDATE turns SET status='cancelled',approved=0,updated=? "
+                              "WHERE id=? AND status='queued'", (now(),turn)).rowcount:
+                return False
+            self.record(db, turn, 'Statut', 'cancelled')
+        self.notify()
+        return True
 
     def claim(self):
         with self.db() as db:

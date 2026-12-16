@@ -13,7 +13,8 @@ const state = {
   id: null, project: null, list: [], files: [], uploads: [], flight: false, busy: false,
   current: null, models: {local: [], codex: [], errors: []}, eventTurn: null,
   eventCursor: 0, turnKey: "", selection: 0, recommendation: 0, updatePending: false, submitAttempt: null,
-  resumeFrom: null, escalateFrom: null, preview: {id: null, cursor: 0, items: new Map()}
+  resumeFrom: null, escalateFrom: null, editedFrom: null,
+  preview: {id: null, cursor: 0, items: new Map()}, activity: new Map(), listRequest: 0, modelRequest: 0
 };
 const project = $("project");
 const composer = $("composer");
@@ -24,6 +25,28 @@ const messages = $("messages");
 const uid = () => crypto.randomUUID().replaceAll("-", "");
 const time = value => new Date(value).toLocaleTimeString("fr-FR", {hour: "2-digit", minute: "2-digit", second: "2-digit"});
 const pairs = values => values.filter(Boolean).join(" · ");
+const isImage = name => /\.(png|jpe?g)$/i.test(name);
+
+function resizePrompt() {
+  if (CSS.supports("field-sizing", "content")) return;
+  prompt.style.height = "auto";
+  prompt.style.height = prompt.scrollHeight + "px";
+}
+
+function copyButton(label, text) {
+  let timer;
+  const control = button(label, async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      control.textContent = "Copié";
+      clearTimeout(timer);
+      timer = setTimeout(() => { control.textContent = label; }, 1500);
+    } catch {
+      requestError(new Error("Le navigateur a refusé l’accès au presse-papiers."));
+    }
+  });
+  return control;
+}
 
 function el(tag, text = "", className = "") {
   const result = document.createElement(tag);
@@ -72,6 +95,7 @@ function dialogError(error) {
 }
 
 function openDialog(title) {
+  releasePreview();
   $("dialog-title").textContent = title;
   content.replaceChildren();
   if (!dialog.open) dialog.showModal();
@@ -99,7 +123,11 @@ async function loadProjects(select) {
 }
 
 async function loadList() {
-  state.list = await api("/api/conversations");
+  const seq = ++state.listRequest;
+  const query = $("thread-search").value.trim();
+  const rows = await api("/api/conversations?q=" + encodeURIComponent(query));
+  if (seq !== state.listRequest || query !== $("thread-search").value.trim()) return;
+  state.list = rows;
   drawList();
 }
 
@@ -107,7 +135,7 @@ function drawList() {
   const threads = $("threads");
   threads.replaceChildren();
   const found = state.list.filter(item => item.project === state.project);
-  if (!found.length) threads.append(el("p", "Aucune conversation enregistrée", "thread-empty"));
+  if (!found.length) threads.append(el("p", $("thread-search").value.trim() ? "Aucun résultat" : "Aucune conversation enregistrée", "thread-empty"));
   for (const row of found) {
     const entry = button(row.title, () => selectConversation(row.id), "thread-button");
     entry.title = row.title;
@@ -129,7 +157,9 @@ function toggleJournal(open) {
 
 function resetDraft() {
   state.escalateFrom = null;
+  state.editedFrom = null;
   prompt.value = "";
+  resizePrompt();
   for (const file of state.uploads) if (file.preview) URL.revokeObjectURL(file.preview);
   state.uploads = [];
   state.files = [];
@@ -145,6 +175,7 @@ async function selectConversation(id, {reset = true, keepJournal = false} = {}) 
   state.id = id;
   state.current = null;
   state.eventTurn = null;
+  state.activity.clear();
   state.turnKey = "";
   state.busy = !!id;
   state.updatePending = false;
@@ -223,9 +254,12 @@ function richText(value) {
       const close = new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
       while (i < lines.length && !close.test(lines[i])) code.push(lines[i++]);
       if (i < lines.length) i++;
+      const wrapper = el("div", "", "code-block");
       const pre = el("pre");
-      pre.append(el("code", code.join("\n")));
-      target.append(pre);
+      const literal = code.join("\n");
+      pre.append(el("code", literal));
+      wrapper.append(copyButton("Copier le code", literal), pre);
+      target.append(wrapper);
     } else if (followsTable(i - 1)) {
       const table = el("table");
       const header = el("thead");
@@ -301,6 +335,155 @@ async function showAttachment(upload, image) {
   }
 }
 
+let previewUrl;
+let dialogVersion = 0;
+function releasePreview() {
+  dialogVersion++;
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = null;
+}
+
+async function previewAttachment(name, source) {
+  openDialog(name);
+  const version = dialogVersion;
+  const blob = await source();
+  if (!dialog.open || version !== dialogVersion) return;
+  previewUrl = URL.createObjectURL(blob);
+  const download = el("a", "Télécharger le fichier", "secondary-button");
+  download.href = previewUrl;
+  download.download = name;
+  const preview = el("div");
+  content.append(preview, download);
+  if (isImage(name)) {
+    const image = el("img", "", "attachment-preview");
+    image.alt = name;
+    image.src = previewUrl;
+    preview.append(image);
+  } else if (!/\.(pdf|docx|zip|xlsx)$/i.test(name)) {
+    const text = await blob.slice(0, 64 * 1024).text();
+    if (!dialog.open || version !== dialogVersion) return;
+    preview.append(el("pre", text + (blob.size > 64 * 1024 ? "\n…" : "")));
+  } else {
+    preview.append(el("p", "Extraction de l’aperçu…", "muted"));
+    try {
+      const attachment = await encodedFile({file:new File([blob], name)});
+      const data = await api("/api/attachment/preview", {attachment});
+      preview.replaceChildren(el("pre", data.text || "Aucun texte à prévisualiser."));
+    } catch (error) {
+      preview.replaceChildren(el("p", error.message, "muted"));
+    }
+  }
+}
+
+function canRegenerate(turn) {
+  const r = turn.request;
+  return ["completed", "needs_review", "cancelled", "interrupted"].includes(turn.status) &&
+    ["local", "python", "codex"].includes(r.route.engine) &&
+    !(r.tests?.length || r.includes?.length || r.resume_from || r.escalate_from || r.delegation ||
+      turn.result?.tasks?.length || turn.result?.receipt?.kind === "coding") && Boolean(r.manifest);
+}
+
+async function editPrompt(turn) {
+  if (state.flight || state.busy) return;
+  if (prompt.value.trim() || state.uploads.length || state.files.length) {
+    requestError(new Error("Envoyez ou videz votre brouillon avant de modifier un ancien prompt."));
+    return;
+  }
+  const r = turn.request;
+  const seq = state.selection;
+  state.flight = true;
+  updateSend();
+  try {
+    const files = await Promise.all(turn.attachments.map(async upload => new File([
+      await api("/api/attachment?id=" + encodeURIComponent(upload.id), undefined, true)
+    ], upload.name, {type: upload.mime || "application/octet-stream"})));
+    if (seq !== state.selection) return;
+    resetDraft();
+    state.editedFrom = turn.id;
+    state.files = [...r.files];
+    prompt.value = r.user_prompt ?? r.prompt;
+    $("mode").value = r.mode || "auto";
+    $("tests").value = (r.tests || []).join(", ");
+    $("includes").value = (r.includes || []).join(", ");
+    $("estimate").value = r.estimate ?? "";
+    $("reserve").value = r.reserve ?? 10;
+    addFiles(files);
+    resizePrompt();
+    prompt.focus();
+    await loadModels(false, r.model, r.effort);
+  } finally {
+    state.flight = false;
+    updateSend();
+    scheduleRecommendation();
+  }
+}
+
+function regenerate(turn) {
+  if (state.flight || state.busy) return;
+  openDialog("Régénérer la réponse");
+  content.append(el("p", turn.request.route.engine === "codex"
+    ? "La nouvelle demande Codex nécessitera votre autorisation et une nouvelle vérification du quota."
+    : "Une nouvelle réponse sera ajoutée à la conversation. La réponse précédente est conservée."));
+  const id = uid();
+  const actions = el("div", "", "dialog-actions");
+  const control = button("Régénérer", async () => {
+    control.disabled = true;
+    state.flight = true;
+    updateSend();
+    try {
+      await api("/api/turn", {id, conversation: turn.conversation, regenerate_from: turn.id});
+      dialog.close();
+      await updateConversation();
+      jumpToLatest();
+    } catch (error) {
+      dialogError(error);
+      control.disabled = false;
+    } finally {
+      state.flight = false;
+      updateSend();
+    }
+  }, "primary-button");
+  actions.append(button("Revenir", () => dialog.close()), control);
+  content.append(actions);
+}
+
+function activityBlock(turn) {
+  const block = el("details", "", "turn-activity");
+  block.dataset.activity = turn.id;
+  const list = el("ol");
+  block.append(el("summary", "Activité"), list);
+  const record = state.activity.get(turn.id);
+  if (record?.open) {
+    list.append(...record.events.map(eventNode));
+    block.open = true;
+  }
+  block.addEventListener("toggle", () => {
+    if (!block.isConnected) return;
+    const current = state.activity.get(turn.id) || {cursor: 0, events: []};
+    current.open = block.open;
+    state.activity.set(turn.id, current);
+    if (block.open) readActivity(block, turn.id).catch(requestError);
+  });
+  return block;
+}
+
+async function readActivity(block, id) {
+  const record = state.activity.get(id);
+  if (!block.open || !record || record.pending) return;
+  record.pending = true;
+  try {
+    const response = await api("/api/events?turn=" + id + "&after=" + record.cursor);
+    if (state.activity.get(id) !== record || !response.length) return;
+    const events = response.filter(event => event.kind !== "Réponse partielle");
+    record.cursor = response.at(-1).id;
+    record.events.push(...events);
+    const current = document.querySelector('[data-activity="' + id + '"] ol');
+    if (current) current.append(...events.map(eventNode));
+  } finally {
+    record.pending = false;
+  }
+}
+
 function turnNode(turn, latest) {
   const card = el("article", "", "turn");
   const user = el("div", "", "user-message");
@@ -309,6 +492,11 @@ function turnNode(turn, latest) {
   user.append(userMeta);
   const userPrompt = turn.request.user_prompt ?? turn.request.prompt;
   if (userPrompt.trim()) user.append(richText(userPrompt));
+  if (!active.has(turn.status)) {
+    const edit = button("Modifier le prompt", () => editPrompt(turn).catch(requestError));
+    edit.disabled = active.has(state.current?.turns.at(-1)?.status);
+    user.append(edit);
+  }
   if (turn.attachments.length || turn.request.files.length) {
     const attachments = el("div", "", "attachments");
     for (const path of turn.request.files) attachments.append(attachmentChip(path));
@@ -322,6 +510,10 @@ function turnNode(turn, latest) {
       }
       chip.append(button("↓", () => showAttachment(upload).catch(requestError), "icon-download"));
       chip.lastChild.setAttribute("aria-label", "Télécharger " + upload.name);
+      const view = button("Aperçu", () => previewAttachment(upload.name, () =>
+        api("/api/attachment?id=" + encodeURIComponent(upload.id), undefined, true)).catch(dialogError));
+      view.setAttribute("aria-label", "Prévisualiser " + upload.name);
+      chip.append(view);
       attachments.append(chip);
     }
     user.append(attachments);
@@ -359,6 +551,29 @@ function turnNode(turn, latest) {
     assistant.append(preview);
   }
   const actions = el("div", "", "message-actions");
+  if (result.answer || result.partial_answer) {
+    actions.append(copyButton("Copier la réponse", result.answer || result.partial_answer));
+  }
+  if (canRegenerate(turn)) {
+    const control = button("Régénérer", () => regenerate(turn));
+    control.disabled = active.has(state.current?.turns.at(-1)?.status);
+    actions.append(control);
+  }
+  if (latest && (turn.status === "queued" || turn.status === "running" && turn.interrupt_state)) {
+    const requested = turn.interrupt_state === "requested";
+    const control = button(requested ? "Arrêt demandé" : "Arrêter", async () => {
+      control.disabled = true;
+      try {
+        await api("/api/stop", {id: turn.id});
+        await updateConversation();
+      } catch (error) {
+        control.disabled = false;
+        requestError(error);
+      }
+    });
+    control.disabled = requested;
+    actions.append(control);
+  }
   actions.append(button("Journal", () => {
     selectEventTurn(turn.id);
     toggleJournal(true);
@@ -434,7 +649,7 @@ function turnNode(turn, latest) {
                           () => reviewCloud(turn), "primary-button"));
     actions.append(button("Annuler la demande", () => decide(turn, false).catch(requestError)));
   }
-  assistant.append(actions);
+  assistant.append(actions, activityBlock(turn));
   card.append(user, assistant);
   return card;
 }
@@ -444,8 +659,10 @@ function drawConversation() {
   const latest = turns.at(-1);
   const key = revision(latest);
   const nearBottom = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 100;
+  const previousScroll = messages.scrollTop;
   $("current-project").textContent = state.project || "";
   $("current-title").textContent = state.current?.title || "Nouvelle conversation";
+  $("manage-thread").hidden = !state.current;
   $("welcome").hidden = turns.length > 0;
   const topLink = $("top-codex");
   const thread = turns.findLast(turn => codexLink(turn.thread_id))?.thread_id;
@@ -455,6 +672,7 @@ function drawConversation() {
     $("turns").replaceChildren(...turns.map(t => turnNode(t, t === latest)));
     state.turnKey = key;
     if (nearBottom) jumpToLatest();
+    else messages.scrollTop = previousScroll;
   }
   state.busy = !!(latest && active.has(latest.status)) || (!!state.id && !state.current);
   if (latest && !state.eventTurn) selectEventTurn(latest.id);
@@ -463,7 +681,7 @@ function drawConversation() {
 }
 
 function revision(turn) {
-  return turn ? pairs([turn.id, turn.status, turn.updated, turn.thread_id]) : "";
+  return turn ? pairs([turn.id, turn.status, turn.updated, turn.thread_id, turn.interrupt_state]) : "";
 }
 
 function updateSend() {
@@ -491,6 +709,12 @@ function eventNode(event) {
   const tokens = [["input_tokens", "entrée"], ["output_tokens", "sortie"], ["cached_input_tokens", "cache"]]
     .filter(([name]) => data[name] != null).map(([name, label]) => data[name] + " " + label);
   if (tokens.length) row.append(el("p", tokens.join(" · ")));
+  if (event.kind === "Contexte préparé") {
+    row.append(el("p", pairs([data.prompt_estimated_tokens + " estimés dans la demande",
+      data.prepared_estimated_tokens + " dans le message préparé", data.sources_estimated_tokens + " dans les sources",
+      data.attachments_estimated_tokens + " dans les pièces texte", data.image_count + " image(s)",
+      data.instruction_files + " fichier(s) d’instructions", data.native_history_reused ? "Session reprise" : ""])));
+  }
   return row;
 }
 
@@ -551,6 +775,9 @@ async function updateConversation() {
       if (titleChanged) await loadList();
     }
     await readPreview(state.current?.turns.at(-1));
+    const latest = state.current?.turns.at(-1);
+    const inline = latest && document.querySelector('[data-activity="' + latest.id + '"]');
+    if (inline) await readActivity(inline, latest.id);
     await readEvents();
   } finally {
     if (selection === state.selection) state.updatePending = false;
@@ -577,11 +804,18 @@ function reviewCloud(turn) {
     content.append(el("pre", instructions.join("\n")));
   }
   if (r.prompt) content.append(el("pre", r.prompt));
+  const native = el("input");
+  native.type = "checkbox";
+  native.checked = localStorage.getItem("aieos-open-native") === "true";
+  const nativeLabel = el("label");
+  nativeLabel.append(native, document.createTextNode(" Ouvrir cette session dans Codex sur Windows"));
+  content.append(nativeLabel);
   const actions = el("div", "", "dialog-actions");
   const allow = button("Autoriser et vérifier le quota", async () => {
     allow.disabled = true;
     try {
-      await decide(turn, true);
+      await decide(turn, true, native.checked);
+      localStorage.setItem("aieos-open-native", String(native.checked));
       dialog.close();
     } catch (error) {
       dialogError(error);
@@ -592,8 +826,8 @@ function reviewCloud(turn) {
   content.append(actions);
 }
 
-async function decide(turn, approved) {
-  await api("/api/authorize", {id: turn.id, approved});
+async function decide(turn, approved, openNative = false) {
+  await api("/api/authorize", {id: turn.id, approved, open_native: openNative});
   selectEventTurn(turn.id);
   if (approved && matchMedia("(min-width: 1051px)").matches) toggleJournal(true);
   await updateConversation();
@@ -602,6 +836,13 @@ async function decide(turn, approved) {
 function drawAttachments() {
   const rack = $("attachments");
   rack.replaceChildren();
+  if (state.editedFrom) {
+    const chip = el("span", "", "project-chip");
+    const remove = button("×", () => { state.editedFrom = null; drawAttachments(); });
+    remove.setAttribute("aria-label", "Retirer la référence au message modifié");
+    chip.append(el("span", "Modification d’un ancien prompt"), remove);
+    rack.append(chip);
+  }
   if (state.resumeFrom) {
     const chip = el("span", "", "project-chip");
     chip.append(el("span", "Reprise de la session Codex"));
@@ -640,23 +881,31 @@ function drawAttachments() {
       scheduleRecommendation();
     });
     remove.setAttribute("aria-label", "Retirer " + upload.file.name);
-    chip.append(remove);
+    const view = button("Aperçu", () => previewAttachment(upload.file.name, async () => upload.file).catch(dialogError));
+    view.setAttribute("aria-label", "Prévisualiser " + upload.file.name);
+    chip.append(view, remove);
     rack.append(chip);
   }
   rack.hidden = !rack.childElementCount;
+  renderModels();
   updateSend();
 }
 
 function addFiles(files) {
   requestError(null);
   for (const file of files) {
+    const extension = file.name.split(".").at(-1).toLowerCase();
+    if (!$("attachment-input").accept.split(",").includes("." + extension)) {
+      requestError(new Error("Format de pièce jointe non pris en charge : " + file.name));
+      continue;
+    }
     if (state.uploads.some(upload => upload.file.name.toLowerCase() === file.name.toLowerCase())) continue;
     const total = state.uploads.reduce((size, upload) => size + upload.file.size, file.size);
     if (state.uploads.length >= 8 || total > 20 * 1024 ** 2 || !file.size || file.size > 8 * 1024 ** 2) {
       requestError(new Error("Joignez jusqu’à 8 fichiers, 8 Mio chacun et 20 Mio au total."));
       continue;
     }
-    const preview = /\.(png|jpe?g)$/i.test(file.name) ? URL.createObjectURL(file) : null;
+    const preview = isImage(file.name) ? URL.createObjectURL(file) : null;
     state.uploads.push({file, preview});
   }
   drawAttachments();
@@ -721,7 +970,7 @@ function draft() {
     prompt: prompt.value, mode, model: $("model").value || null, effort: $("effort").value || null,
     files: state.files, tests: development ? names("tests") : [], includes: development ? names("includes") : [],
     estimate: $("estimate").value, reserve: $("reserve").value || "10", resume_from: state.resumeFrom,
-    escalate_from: mode === "codex" ? state.escalateFrom : null
+    escalate_from: mode === "codex" ? state.escalateFrom : null, edited_from: state.editedFrom
   };
 }
 
@@ -789,29 +1038,100 @@ async function send(event) {
   }
 }
 
-async function loadModels(refresh = false) {
-  const mode = $("mode").value;
-  const engine = mode === "codex" || mode === "coding" ? "codex" : "local";
-  const models = await api("/api/models?provider=" + engine + "&refresh=" + Number(refresh));
-  if (mode !== $("mode").value) return;
-  state.models = models;
-  const modelSelect = $("model");
-  const prev = modelSelect.value;
-  modelSelect.replaceChildren(new Option("Par défaut", ""), ...models[engine].map(item =>
-    new Option(item.model + (item.vision ? " · image" : ""), item.model)));
-  if (models[engine].some(item => item.model === prev)) modelSelect.value = prev;
-  modelSelect.disabled = mode === "auto";
-  $("model-status").textContent = models.errors.join(" · ");
-  loadEffort();
+function manualEngine() {
+  return ["codex", "coding"].includes($("mode").value) ? "codex" : "local";
 }
 
-function loadEffort() {
-  const item = [...state.models.local, ...state.models.codex].find(x => x.model === $("model").value);
+async function loadModels(refresh = false, preferred, effort) {
+  const mode = $("mode").value;
+  const engine = manualEngine();
+  const seq = ++state.modelRequest;
+  const models = await api("/api/models?provider=" + engine + "&refresh=" + Number(refresh));
+  if (mode !== $("mode").value || seq !== state.modelRequest) return;
+  state.models = models;
+  renderModels(preferred, effort);
+}
+
+function renderModels(preferred, effort) {
+  const mode = $("mode").value;
+  const engine = manualEngine();
+  const vision = state.uploads.some(upload => isImage(upload.file.name));
+  const compatible = state.models[engine].filter(item =>
+    (vision ? item.vision : (item.completion ?? engine === "codex")) &&
+    (mode !== "coding" || item.tools !== false));
+  const modelSelect = $("model");
+  const prev = preferred ?? modelSelect.value;
+  modelSelect.replaceChildren(new Option(vision ? "Vision automatique" : "Par défaut", ""),
+    ...compatible.map(item => new Option(item.model, item.model)));
+  if (compatible.some(item => item.model === prev)) modelSelect.value = prev;
+  modelSelect.disabled = mode === "auto";
+  $("model-status").textContent = pairs([...(state.models.errors || []),
+    vision && mode !== "auto" && !compatible.length ? "Aucun modèle vision déclaré pour ce moteur." : ""]);
+  loadEffort(effort);
+}
+
+function loadEffort(preferred) {
+  const item = state.models[manualEngine()].find(x => x.model === $("model").value);
   const control = $("effort");
-  const last = control.value;
+  const last = preferred ?? control.value;
   control.replaceChildren(new Option("Par défaut", ""), ...(item?.efforts || []).map(e => new Option(e, e)));
-  control.value = item?.efforts.includes(last) ? last : "";
-  control.disabled = !item?.efforts.length || $("mode").value === "auto";
+  control.value = item?.efforts?.includes(last) ? last : "";
+  control.disabled = !item?.efforts?.length || $("mode").value === "auto";
+  const flag = value => value === true ? "oui" : value === false ? "non" : "non déclaré";
+  $("model-capabilities").textContent = item ? pairs([
+    "Texte " + flag(item.completion), "Vision " + flag(item.vision), "Outils " + flag(item.tools),
+    "Raisonnement " + flag(item.reasoning)]) : "";
+}
+
+function manageConversation() {
+  const current = state.current;
+  if (!current) return;
+  openDialog("Gérer la conversation");
+  const field = el("label", "Titre", "field");
+  const title = el("input");
+  title.maxLength = 120;
+  title.value = current.title;
+  field.append(title);
+  const actions = el("div", "", "dialog-actions");
+  const save = button("Renommer", async () => {
+    save.disabled = true;
+    try {
+      await api("/api/conversation/rename", {id: current.id, title: title.value});
+      if (state.id === current.id && state.current) {
+        state.current.title = title.value.trim();
+        drawConversation();
+      }
+      dialog.close();
+      await loadList();
+    } catch (error) {
+      dialogError(error);
+    } finally {
+      save.disabled = false;
+    }
+  }, "primary-button");
+  const remove = button("Supprimer…", () => {
+    openDialog("Supprimer la conversation ?");
+    content.append(el("p", "Les messages, événements et pièces jointes de cette conversation seront supprimés d’AIEOS. Les rapports indépendants et la session Codex native restent accessibles."));
+    const confirm = button("Supprimer la conversation", async () => {
+      confirm.disabled = true;
+      try {
+        await api("/api/conversation/delete", {id: current.id, confirmed: true});
+        dialog.close();
+        if (state.id === current.id) await selectConversation(null);
+        await loadList();
+      } catch (error) {
+        dialogError(error);
+        confirm.disabled = false;
+      }
+    }, "primary-button");
+    const row = el("div", "", "dialog-actions");
+    row.append(button("Revenir", manageConversation), confirm);
+    content.append(row);
+  });
+  actions.append(remove, save);
+  content.append(field, actions);
+  title.focus();
+  title.select();
 }
 
 function projectDialog() {
@@ -907,8 +1227,22 @@ composer.addEventListener("drop", event => {
   addFiles(event.dataTransfer.files);
 });
 prompt.addEventListener("input", () => {
+  resizePrompt();
   updateSend();
   scheduleRecommendation();
+});
+prompt.addEventListener("paste", event => {
+  const clipboard = event.clipboardData;
+  if (!clipboard) return;
+  const images = [...clipboard.items].filter(item => item.kind === "file" && ["image/png", "image/jpeg"].includes(item.type))
+    .map(item => item.getAsFile()).filter(Boolean);
+  if (!images.length) return;
+  event.preventDefault();
+  const text = clipboard.getData("text/plain");
+  if (text) prompt.setRangeText(text, prompt.selectionStart, prompt.selectionEnd, "end");
+  addFiles(images.map(file => new File([file], "capture-" + uid().slice(0, 12) +
+    (file.type === "image/jpeg" ? ".jpg" : ".png"), {type: file.type})));
+  resizePrompt();
 });
 prompt.addEventListener("keydown", event => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
@@ -924,6 +1258,12 @@ $("attachment-input").addEventListener("change", event => {
 $("pick-files").addEventListener("click", () => chooseProjectFiles().catch(dialogError));
 $("add-project").addEventListener("click", projectDialog);
 $("new-thread").addEventListener("click", () => selectConversation(null));
+$("manage-thread").addEventListener("click", manageConversation);
+let searchTimer;
+$("thread-search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadList().catch(requestError), 160);
+});
 project.addEventListener("change", () => {
   state.project = project.value;
   selectConversation(null);
@@ -932,6 +1272,7 @@ $("toggle-sidebar").addEventListener("click", () => toggleSidebar(!$("sidebar").
 $("toggle-journal").addEventListener("click", () => toggleJournal($("journal").hidden));
 $("close-journal").addEventListener("click", () => toggleJournal(false));
 $("close-dialog").addEventListener("click", () => dialog.close());
+dialog.addEventListener("close", releasePreview);
 $("history").addEventListener("click", () => missionHistory().catch(dialogError));
 $("capabilities").addEventListener("click", () => capabilities().catch(dialogError));
 $("mode").addEventListener("change", () => {
@@ -961,6 +1302,7 @@ for (const control of document.querySelectorAll("[data-suggestion]")) {
       summarize: "Résume le document joint et relève les points importants.",
       explain: "Explique le rôle du code sélectionné et ses points d’entrée."
     }[type];
+    resizePrompt();
     updateSend();
     scheduleRecommendation();
     if (type === "summarize") $("attachment-input").click();
@@ -969,6 +1311,7 @@ for (const control of document.querySelectorAll("[data-suggestion]")) {
 }
 
 async function initialize() {
+  resizePrompt();
   updateSend();
   await loadProjects();
   await loadList();

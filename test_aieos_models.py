@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import aieos_codex
 import aieos_coding
+from aieos_codex_binary import npm_candidates
 import aieos_mission
 import aieos_models as models
 import aieos_web
@@ -50,6 +51,20 @@ for line in sys.stdin:
         self.assertEqual([m['model'] for m in catalog['local']], ['demo:4b'])
         self.assertEqual(catalog['local'][0]['efforts'], ['off','on'])
         self.assertEqual([m['efforts'] for m in catalog['codex']], [['high']])
+
+    def test_windows_npm_discovery_requires_matching_native_package(self):
+        with tempfile.TemporaryDirectory() as folder:
+            prefix = Path(folder)
+            launcher = prefix / 'node_modules' / '@openai' / 'codex'
+            native = launcher / 'node_modules' / '@openai' / 'codex-win32-x64'
+            native.mkdir(parents=True)
+            manifest = native / 'package.json'
+            (launcher / 'package.json').write_text(json.dumps({'name':'@openai/codex','version':'0.166.0'}))
+            binary = native / 'vendor' / 'x86_64-pc-windows-msvc' / 'bin' / 'codex.exe'
+            manifest.write_text(json.dumps({'name':'@openai/codex','version':'0.166.0-win32-x64'}))
+            self.assertIn((binary, '0.166.0'), list(npm_candidates(prefix, 'x64')))
+            manifest.write_text(json.dumps({'name':'@openai/codex','version':'0.165.0-win32-x64'}))
+            self.assertNotIn((binary, '0.166.0'), list(npm_candidates(prefix, 'x64')))
 
     def test_quota_and_approval(self):
         with patch.object(models,'read_quota',side_effect=[example(80),example(11),RuntimeError()]):

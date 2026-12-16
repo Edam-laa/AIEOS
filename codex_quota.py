@@ -2,7 +2,7 @@
 import json
 import math
 import queue
-import shutil
+from aieos_codex_binary import resolve_codex
 import subprocess
 import threading
 import time
@@ -52,6 +52,7 @@ def app_server(command, timeout, *, cwd=None, experimental=False):
     except OSError as exc:
         raise QuotaProbeError('Unable to start Codex App Server') from exc
     inbox=queue.Queue(); deadline=time.monotonic()+timeout
+    write_lock = threading.Lock()
     def reader():
         try:
             for line in iter(lambda: proc.stdout.readline(4 * 1024 * 1024 + 1), ''):
@@ -63,7 +64,8 @@ def app_server(command, timeout, *, cwd=None, experimental=False):
     thread=threading.Thread(target=reader,daemon=True); thread.start()
     def send(message):
         try:
-            proc.stdin.write(json.dumps(message)+'\n'); proc.stdin.flush()
+            with write_lock:
+                proc.stdin.write(json.dumps(message)+'\n'); proc.stdin.flush()
         except (OSError,ValueError) as exc:
             raise QuotaProbeError('App Server input closed') from exc
     def receive():
@@ -99,7 +101,9 @@ def app_server(command, timeout, *, cwd=None, experimental=False):
         send({'method':'initialized','params':{}})
         yield send, response, receive
     finally:
-        try: proc.stdin.close()
+        try:
+            with write_lock:
+                proc.stdin.close()
         except OSError: pass
         try: proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
@@ -110,8 +114,8 @@ def app_server(command, timeout, *, cwd=None, experimental=False):
 
 def _metadata(command, timeout, models):
     if command is None:
-        exe=shutil.which('codex.exe') or shutil.which('codex')
-        if not exe: raise QuotaProbeError('Codex executable not found in PATH')
+        exe=resolve_codex()
+        if not exe: raise QuotaProbeError('No verified Codex executable found')
         command=[exe,'app-server']
     with app_server(command,timeout) as (send,response,_):
         if not models:

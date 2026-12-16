@@ -94,6 +94,7 @@ select, input:not([type="checkbox"]) {
 }
 .thread-button[aria-current="page"] { border-color: #414356; background: #292a37; }
 .thread-empty { font-size: 13px; padding: 8px; color: var(--muted); }
+#thread-search { margin: 0 0 7px; width: 100%; }
 .sidebar-foot { margin-top: auto; padding-top: 14px; }
 .sidebar-foot button { color: var(--muted); }
 .sidebar-foot span { display: inline-block; width: 22px; color: var(--accent); }
@@ -135,6 +136,11 @@ select, input:not([type="checkbox"]) {
 .message-content pre { background: var(--sidebar); margin: 8px 0; max-width: 100%; padding: 12px; overflow: auto; white-space: pre; border: 1px solid var(--line); border-radius: 8px; }
 .message-content code { font-family: Consolas, "Courier New", monospace; }
 .message-actions { display: flex; flex-wrap: wrap; gap: 4px; margin: 9px 0 0; }
+.code-block { margin: 9px 0; }
+.code-block pre { margin-top: 4px; }
+.turn-activity { margin-top: 8px; color: var(--muted); font-size: 13px; }
+.turn-activity summary { cursor: pointer; }
+.turn-activity ol { list-style: none; padding: 9px 0 0; margin: 0; }
 .status { color: var(--muted); }
 .status[data-status="running"], .status[data-status="queued"] { color: var(--accent); }
 .status[data-status="completed"] { color: var(--positive); }
@@ -143,7 +149,7 @@ select, input:not([type="checkbox"]) {
 .composer { padding: 10px; border: 1px solid #4a4b5e; background: var(--surface); border-radius: 15px; }
 .composer:focus-within { border-color: #726da5; }
 .composer.dragging { outline: 2px solid var(--accent); outline-offset: 3px; }
-.composer textarea { display: block; width: 100%; min-height: 56px; max-height: min(34dvh, 20rem); field-sizing: content; padding: 6px; resize: vertical; background: transparent; border: 0; line-height: 1.5; }
+.composer textarea { display: block; width: 100%; min-height: 56px; max-height: min(34dvh, 20rem); field-sizing: content; padding: 6px; resize: none; background: transparent; border: 0; line-height: 1.5; }
 .composer textarea:focus-visible { outline: none; }
 .composer textarea::placeholder { color: var(--muted); }
 .composer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-top: 7px; }
@@ -161,6 +167,7 @@ select, input:not([type="checkbox"]) {
 .field input, .field select { width: 100%; color: var(--text); }
 #model-status:empty { display: none; }
 #model-status { margin: 4px 2px 0; }
+#model-capabilities { margin: 4px 2px 0; }
 .recommendation { display: flex; align-items: baseline; gap: 7px; min-height: 28px; padding: 7px 2px 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
 .activity-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--positive); flex: 0 0 7px; }
 .notice { padding: 7px 10px; margin-bottom: 7px; color: var(--warning); background: #32262a; border: 1px solid #65434e; border-radius: 8px; }
@@ -185,6 +192,7 @@ dialog::backdrop { background: #090a10b8; }
 #dialog-content { padding: 14px; display: grid; gap: 10px; }
 #dialog-content > p { line-height: 1.55; }
 #dialog-content pre { max-height: 55dvh; margin: 4px 0; padding: 8px; white-space: pre-wrap; overflow: auto; overflow-wrap: anywhere; background: var(--canvas); }
+#dialog-content .attachment-preview { max-width: 100%; max-height: 62dvh; object-fit: contain; }
 .dialog-list { display: grid; gap: 4px; max-height: 55dvh; overflow: auto; }
 .dialog-list label, .dialog-list button { padding: 7px 8px; text-align: left; overflow-wrap: anywhere; }
 .dialog-list label { display: flex; align-items: center; gap: 8px; }

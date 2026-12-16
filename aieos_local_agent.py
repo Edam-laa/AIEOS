@@ -6,6 +6,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+from threading import Event
 import time
 import unittest
 from unittest.mock import patch
@@ -151,13 +152,21 @@ class LocalProvider:
             payload['options']['num_predict'] = predict
         return payload
 
-    def stream_chat(self, messages, tools, *, predict, on_delta):
+    def stream_chat(self, messages, tools, *, predict, on_delta, interrupt=None):
         payload = self.payload(messages, tools, predict)
         payload['stream'] = True
         parts, calls = [], []
         last, visible = {}, ''
         updated = time.monotonic()
         size = 0
+        stopped = Event()
+
+        def register(close):
+            def stop():
+                close()
+                stopped.set()
+            interrupt(stop if close else None)
+
         def consume(value):
             nonlocal last, visible, updated, size
             if not isinstance(value, dict) or value.get('error'):
@@ -184,11 +193,13 @@ class LocalProvider:
                     visible = public
                 updated = time.monotonic()
         try:
-            request('/api/chat', payload, on_event=consume)
+            request('/api/chat', payload, on_event=consume, **({'interrupt':register} if interrupt else {}))
         except (OSError, ValueError):
-            if not parts:
+            if not parts and not stopped.is_set():
                 raise
             last = {**last, 'done':False, 'done_reason':'stream_error'}
+        if stopped.is_set() and last.get('done') is not True:
+            last = {**last, 'done':False, 'done_reason':'cancelled'}
         return {**last, 'message': {'content':''.join(parts), 'tool_calls':calls}}
 
     def chat(self, messages, tools, *, predict=None):

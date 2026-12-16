@@ -9,7 +9,7 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
+from aieos_codex_binary import resolve_codex
 import subprocess
 import sys
 import tempfile
@@ -173,7 +173,7 @@ def live_mode():
     return read_windows_mode()
 
 def run(project, root, edits, tests, includes, prompt, estimate, approved=False, *,
-        runner=subprocess.run, finder=shutil.which, admit=live_admit, mode_reader=live_mode, model=None, effort=None,
+        runner=subprocess.run, finder=None, admit=live_admit, mode_reader=live_mode, model=None, effort=None,
         emit=None, jobs=None, expected_sources=None, images=(), scoped=False, approved_instructions=None,
         broader_read_consent=False, local_candidate=None):
     root = Path(root).resolve(strict=True)
@@ -190,7 +190,7 @@ def run(project, root, edits, tests, includes, prompt, estimate, approved=False,
         raise ValueError('Une copie protégée, un seul fichier et aucun envoi d’image sont requis.')
     if local_candidate is None and any(os.environ.get(k) for k in ('OPENAI_API_KEY','CODEX_API_KEY')):
         return {'status':'blocked','reason':'API key environment present','cloud_execution_attempted':False},None
-    exe = finder('codex.exe') or (finder('codex') if not scoped else None)
+    exe = resolve_codex(finder)
     if not exe: raise ValueError('Codex not found')
     mode = mode_reader()
     if mode not in ('unelevated','elevated','mxc'): raise ValueError('Invalid Windows sandbox selector')

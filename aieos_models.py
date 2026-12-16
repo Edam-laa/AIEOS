@@ -39,6 +39,7 @@ def discover_local(result):
                 limits = [v for k, v in (info.get('model_info') or {}).items()
                           if k.endswith('.context_length') and type(v) is int and v > 0]
                 result['local'].append(dict(model=name, efforts=efforts, tools='tools' in caps,
+                                            reasoning='thinking' in caps,
                                             vision='vision' in caps, completion='completion' in caps or 'tools' in caps or 'vision' in caps,
                                             context=min(limits, default=None), digest=entry.get('digest'),
                                             size=entry.get('size') or 0))
@@ -59,6 +60,9 @@ def discover_codex(result):
             result['codex'].append(dict(model=name, efforts=efforts, default=entry.get('isDefault'),
                                         preferred=entry.get('defaultReasoningEffort'),
                                         vision='image' in (entry.get('inputModalities') or []),
+                                        completion='text' in (entry.get('inputModalities') or ['text']),
+                                        reasoning=bool(efforts),
+                                        tools=entry.get('supportsTools') if type(entry.get('supportsTools')) is bool else None,
                                         context=entry.get('contextWindow')))
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError):
         result['errors'].append('Catalogue Codex indisponible')

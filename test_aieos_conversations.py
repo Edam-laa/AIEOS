@@ -12,6 +12,7 @@ import unittest
 import uuid
 import zipfile
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -22,6 +23,7 @@ from aieos_codex import stream_turn
 from aieos_codex_session import DISABLED_FEATURES, text_session
 from aieos_conversations import Conversations
 from aieos_graph import example
+from aieos_local_agent import LocalProvider
 from aieos_web import Handler, Server
 
 
@@ -80,6 +82,7 @@ class ConversationsTest(unittest.TestCase):
         self.gate = threading.Event()
         self.plan_calls = []
         self.instruction_scope = {}
+        self.opened_threads = []
 
     def discovery(self, **_):
         return {
@@ -126,7 +129,8 @@ class ConversationsTest(unittest.TestCase):
                             discovery=self.discovery,
                             orchestrator_options={'provider': lambda *a, **k: FakeProvider(self.calls, self.gate, *a, **k),
                                                   'quota': lambda: example(self.quota_remaining),
-                                                  'codex': self.codex, 'planner': self.planner})
+                                                  'codex': self.codex, 'planner': self.planner,
+                                                  'native_opener': self.opened_threads.append})
             thread = threading.Thread(target=server.serve_forever)
             thread.start()
             self.server = server
@@ -151,6 +155,115 @@ class ConversationsTest(unittest.TestCase):
 
     def conversation(self):
         return self.api('conversation', {'project':'Démo'})['id']
+
+    def test_edit_search_rename_and_confirmed_delete(self):
+        with self.running():
+            preview = attachment('notes.zip', archive([('notes.txt', 'Texte local de test')]))
+            self.assertIn('Texte local de test', self.api('attachment/preview', {'attachment':preview})['text'])
+            ident = self.conversation()
+            other = self.conversation()
+            upload = attachment('demo.txt', b'shared content')
+            original = self.turn(ident, 'Explique la flore.', mode='local', attachments=[upload])
+            self.wait_for(ident, 'completed')
+            edited = self.turn(ident, 'Explique les roses.', mode='local', edited_from=original)
+            self.wait_for(ident, 'completed')
+            turns = self.api('conversation?id=' + ident)['turns']
+            self.assertEqual([t['id'] for t in turns], [original, edited])
+            self.assertEqual(turns[-1]['request']['history_before'], turns[0]['ordinal'])
+            with self.assertRaises(HTTPError):
+                self.turn(other, 'Impossible de modifier ce message.', edited_from=original)
+            self.turn(other, 'Autre conversation.', mode='local', attachments=[upload])
+            self.wait_for(other, 'completed')
+            self.api('conversation/rename', {'id':ident, 'title':'Édition flórale'})
+            self.assertEqual(self.api('conversations?q=edition')[0]['id'], ident)
+            self.assertEqual(self.api('conversations?q=roses')[0]['id'], ident)
+            with self.assertRaises(HTTPError):
+                self.api('conversation/delete', {'id':ident})
+            self.api('conversation/delete', {'id':ident, 'confirmed':True})
+            self.assertEqual(self.api('conversations?q=edition'), [])
+            remaining = self.api('conversation?id=' + other)['turns'][0]['attachments'][0]['id']
+            self.assertEqual(self.api('attachment?id=' + remaining), b'shared content')
+
+    def test_read_only_regeneration_requires_fresh_quota_and_approval(self):
+        with self.running():
+            ident = self.conversation()
+            source = self.turn(ident, 'Analyse ces sources.', mode='codex', files=['module.py'], estimate=5)
+            with self.assertRaises(HTTPError):
+                self.api('conversation/delete', {'id':ident, 'confirmed':True})
+            self.api('authorize', {'id':source, 'approved':True, 'open_native':True})
+            self.wait_for(ident, 'completed')
+            first = self.api('conversation?id=' + ident)['turns'][0]['result']
+            self.assertGreater(first['context_metrics']['sources_estimated_tokens'], 0)
+            self.assertEqual(first['usage']['input_tokens'], 50)
+            self.assertEqual(self.opened_threads, [THREAD])
+            self.assertNotIn('Fichiers projet autorisés', self.cloud_calls[-1][3])
+            retry = self.turn(ident, '', regenerate_from=source)
+            self.wait_for(ident, 'approval_required')
+            self.assertEqual(len(self.cloud_calls), 1)
+            self.api('authorize', {'id':retry, 'approved':False})
+            self.wait_for(ident, 'cancelled')
+            (self.root / 'module.py').write_text('answer = 50\n', encoding='utf-8')
+            with self.assertRaises(HTTPError):
+                self.turn(ident, '', regenerate_from=source)
+
+    def test_coding_turn_cannot_be_regenerated(self):
+        (self.root / 'test_module.py').write_text('import unittest\n', encoding='utf-8')
+        with self.running():
+            ident = self.conversation()
+            coding = self.turn(ident, 'Corrige la constante.', mode='coding', files=['module.py'],
+                               tests=['test_module.py'], estimate=5)
+            self.api('authorize', {'id':coding,'approved':False})
+            self.wait_for(ident, 'cancelled')
+            with self.assertRaises(HTTPError):
+                self.turn(ident, '', regenerate_from=coding)
+
+    def test_ollama_stop_closes_the_stream_before_final_output(self):
+        ready, first_chunk, disconnected = threading.Event(), threading.Event(), threading.Event()
+        callbacks, outcomes = [], []
+
+        class Stream(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"done":false,"message":{"content":"Fragment"}}\n')
+                self.wfile.flush()
+                first_chunk.set()
+                self.connection.settimeout(4)
+                if self.connection.recv(1) == b'':
+                    disconnected.set()
+
+        def register(callback):
+            callbacks.append(callback)
+            if callback:
+                ready.set()
+
+        def generate():
+            provider = LocalProvider('test-local', verified=True)
+            outcomes.append(provider.stream_chat([], [], predict=32, on_delta=lambda _:None, interrupt=register))
+
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Stream)
+        serving = threading.Thread(target=server.serve_forever)
+        serving.start()
+        worker = threading.Thread(target=generate)
+        try:
+            with patch('aieos.OLLAMA_PORT', server.server_port):
+                worker.start()
+                self.assertTrue(ready.wait(3) and first_chunk.wait(3))
+                callbacks[0]()
+                self.assertTrue(disconnected.wait(2))
+                worker.join(2)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(outcomes[0]['done_reason'], 'cancelled')
+                self.assertIsNone(callbacks[-1])
+        finally:
+            worker.join(5)
+            server.shutdown()
+            server.server_close()
+            serving.join()
 
     def turn(self, conversation, prompt, **options):
         body = {'id': uuid.uuid4().hex, 'conversation': conversation, 'prompt': prompt, **options}
@@ -761,6 +874,34 @@ class DocumentTest(unittest.TestCase):
                 self.assertIn({'type':'item.agent_message.delta','item_id':'j','delta':'O'}, public)
                 self.assertNotIn('Autre tour', str(public))
                 self.assertNotIn('Interne', str(public))
+                sent.clear()
+                notifications = iter([
+                    {'id':4, 'result':{}},
+                    {'method':'item/agentMessage/delta', 'params':{'threadId':THREAD,'turnId':'x',
+                                                                 'itemId':'p','delta':'Partiel'}},
+                    {'method':'turn/completed', 'params':{'threadId':THREAD,'turn':{'id':'x','status':'interrupted'}}},
+                ])
+                events.clear()
+                stopped = text_session(sys.executable,root,'Analyse','demo','low',[],None,
+                                       lambda *parts: events.append(parts),
+                                       interrupt=lambda stop: stop() if stop else None)
+                self.assertEqual(sent[-1]['method'], 'turn/interrupt')
+                self.assertEqual(sent[-1]['params'], {'threadId':THREAD,'turnId':'x'})
+                self.assertEqual(stopped['status'], 'interrupted')
+                self.assertIn('Partiel', str(events))
+                sent.clear()
+                notifications = iter([
+                    {'id':4, 'error':{'code':-32602}},
+                    {'method':'item/completed', 'params':{'threadId':THREAD,'turnId':'x',
+                                                         'item':{'type':'agentMessage','id':'p','text':'Suite'}}},
+                    {'method':'turn/completed', 'params':{'threadId':THREAD,'turn':{'id':'x','status':'completed'}}},
+                ])
+                events.clear()
+                refused_stop = text_session(sys.executable,root,'Analyse','demo','low',[],None,
+                                            lambda *parts: events.append(parts),
+                                            interrupt=lambda stop: stop() if stop else None)
+                self.assertEqual(refused_stop['status'], 'completed_unverified')
+                self.assertIn('Arrêt refusé', [kind for kind, _ in events])
                 sent.clear()
                 config['mcp_servers'] = {'unexpected': {'enabled':True}}
                 refusal = text_session(sys.executable,root,'Données approuvées','demo','low',[],None,

@@ -27,6 +27,14 @@ from aieos_mission import now, save
 from aieos_timeline import observed
 
 ROOT = Path(__file__).resolve().parent
+
+
+def open_codex_native(thread):
+    if os.name != 'nt':
+        raise OSError('Ouverture automatique de Codex indisponible.')
+    os.startfile('codex://threads/' + str(uuid.UUID(thread)))
+
+
 FIRST = re.compile(r"^\s*(?:lis|affiche|donne(?:-moi)?|extrais|lire|renvoie)\s+(?:exactement\s+)?(?:la\s+)?première ligne\b|^\s*(?:read|show|return|extract)\s+(?:the\s+)?first line\b", re.I)
 TABLE = re.compile(r"^\s*(?:compte les lignes|compter les lignes|inspecte le (?:csv|tsv)|count (?:the )?rows)\b", re.I)
 EDIT = re.compile(r"^\s*(?:corrige|impl[ée]mente|modifie|répare|ajoute|refactorise|fix|implement|modify|patch|refactor|add)\b", re.I)
@@ -237,8 +245,9 @@ def registered_root(conversation):
 
 def find_model(catalog, route, selected, effort=None, vision=False):
     key = 'codex' if route in ('codex','coding') else 'local'
-    items = [m for m in catalog[key] if (not vision or m.get('vision'))
-             and (key != 'local' or m.get('completion', m.get('tools', False)))]
+    items = [m for m in catalog[key] if (m.get('vision') if vision else
+             m.get('completion', m.get('tools', False) if key == 'local' else True))
+             and (route != 'coding' or m.get('tools') is not False)]
     if selected:
         item = next((m for m in items if m['model'] == selected), None)
         if not item or (effort and effort not in item['efforts']):
@@ -523,8 +532,12 @@ class IncompleteLocal(ValueError):
         self.partial = partial
 
 
+class InterruptedLocal(IncompleteLocal):
+    pass
+
+
 class LocalContext:
-    def __init__(self, model, effort, provider_factory, emit, context):
+    def __init__(self, model, effort, provider_factory, emit, context, *, interrupt=None):
         self.model = model
         maximum = model.get('context')
         self.context = min(context, maximum) if type(maximum) is int and maximum > 0 else context
@@ -534,6 +547,7 @@ class LocalContext:
         if self.budget < 800:
             raise ValueError('La fenêtre locale découverte est trop petite pour ce parcours.')
         self.provider = provider_factory(model['model'], effort, num_ctx=self.context, verified=True)
+        self.interrupt = interrupt if isinstance(self.provider, LocalProvider) else None
         self.effort = effort
         self.emit = emit
         self.metrics = []
@@ -558,7 +572,8 @@ class LocalContext:
             self.emit('Appel local', self.model['model'])
             try:
                 if progress and hasattr(self.provider, 'stream_chat'):
-                    reply = self.provider.stream_chat(messages, [], predict=predicted, on_delta=progress)
+                    options = {'interrupt':self.interrupt} if self.interrupt else {}
+                    reply = self.provider.stream_chat(messages, [], predict=predicted, on_delta=progress, **options)
                 else:
                     reply = self.provider.chat(messages, [], predict=predicted)
             except (OSError, ValueError) as exc:
@@ -572,6 +587,8 @@ class LocalContext:
                 self.emit('Tokens observés', 'Ollama', metrics)
             message = reply.get('message') or {}
             content = assistant_text(self.model['model'], message) if isinstance(message, dict) else ''
+            if meta['done_reason'] == 'cancelled':
+                raise InterruptedLocal('Connexion de génération Ollama fermée à la demande.', content or partial)
             if reply.get('done') is True and meta['done_reason'] != 'length' and not meta['tool_calls'] and content:
                 return content
             if public and len(content) > len(partial) and not meta['tool_calls']:
@@ -629,7 +646,8 @@ class LocalContext:
 class Orchestrator:
     def __init__(self, store, *, root=ROOT, catalog=None, local_context=4096,
                  provider=LocalProvider, planner=aieos_planner.ollama_plan,
-                 codex=aieos_codex.run_mission, coding=aieos_coding.run, quota=aieos_codex.read_quota):
+                 codex=aieos_codex.run_mission, coding=aieos_coding.run, quota=aieos_codex.read_quota,
+                 native_opener=open_codex_native):
         self.store = store
         self.root = Path(root)
         self.get_catalog = catalog or (lambda **options: aieos_models.discover(
@@ -640,6 +658,10 @@ class Orchestrator:
         self.codex = codex
         self.coding = coding
         self.quota = quota
+        self.native_opener = native_opener
+        self.interrupt_lock = threading.Lock()
+        self.interrupts = {}
+        self.stopping = set()
         self.stop_event = threading.Event()
         self.worker_thread = None
         self.lock = None
@@ -675,6 +697,25 @@ class Orchestrator:
         if not isinstance(ident, str) or uuid.UUID(hex=ident).hex != ident:
             raise ValueError('Identifiant de demande invalide.')
         c = self.store.conversation(conv)
+        if body.get('regenerate_from'):
+            previous = self.store.turn(body['regenerate_from'])
+            req = previous['request']
+            prior_result = previous['result'] or {}
+            if (previous['conversation'] != conv or previous['status'] not in ('completed','needs_review','cancelled','interrupted')
+                    or req['route']['engine'] not in ('local','python','codex') or req.get('resume_from') or req.get('delegation')
+                    or req.get('escalate_from') or req.get('tests') or req.get('includes')
+                    or prior_result.get('tasks') or (prior_result.get('receipt') or {}).get('kind') == 'coding'
+                    or set(req.get('manifest', {})) != set(req['files'])):
+                raise ValueError('Cette demande ne peut pas être régénérée en sécurité.')
+            if req['files']:
+                original = project_files(registered_root(c), req['files']).files
+                if {name:fingerprint(snapshot(path)) for name, path in original.items()} != req['manifest']:
+                    raise ValueError('Les sources ont changé. Modifiez le message pour préparer un nouveau périmètre.')
+            request = {**req, 'regenerate_from':previous['id'],
+                       'history_before':req.get('history_before', previous['ordinal'])}
+            request.pop('open_native', None)
+            uploads = [(a['name'], a['digest'], a['mime'], a['data']) for a in self.store.uploads(previous['id'])]
+            return self.store.submit(conv, ident, request, uploads)
         if body.get('retry_from'):
             previous = self.store.turn(body['retry_from'])
             request = previous['request']
@@ -688,6 +729,10 @@ class Orchestrator:
             uploads = [(a['name'], a['digest'], a['mime'], a['data']) for a in self.store.uploads(previous['id'])]
             return self.store.submit(conv, ident, {**request, 'retry_from':previous['id'],
                                                    'history_before':request.get('history_before', previous['ordinal'])}, uploads)
+        edited = self.store.turn(body['edited_from']) if body.get('edited_from') else None
+        if edited and (edited['conversation'] != conv or edited['status'] in
+                       ('queued','running','approval_required','waiting_quota')):
+            raise ValueError('Ce message ne peut pas être modifié dans cette conversation.')
         uploads = read_uploads(body.get('attachments', []))
         prompt = body.get('prompt', '')
         if not isinstance(prompt, str) or len(prompt.encode('utf-8')) > MAX_PROMPT:
@@ -721,6 +766,7 @@ class Orchestrator:
         if intent == 'conversation' and mode in ('auto','local') and FOLLOWUP.search(
                 normalized_prompt((body.get('prompt') or '').lstrip())):
             reference = next((t for t in reversed(self.store.turns(conv)) if t['id'] != ident
+                              and (not edited or t['ordinal'] < edited['ordinal'])
                               and t['status'] == 'completed' and t['request'].get('files')), None)
             if reference:
                 intent = intent_for(body, uploads, has_project_history=True)
@@ -736,6 +782,8 @@ class Orchestrator:
                                              'clarify_project','clarify_edit') and mode in ('auto','local')
                 else registered_root(c))
         request = request_for(root, body, catalog, uploads, intent=intent, context_prompt=context_prompt)
+        if edited:
+            request.update(edited_from=edited['id'], history_before=edited['ordinal'])
         if probe:
             request['intent_probe'] = probe
         if escalation:
@@ -777,6 +825,31 @@ class Orchestrator:
             request['route']['model'] = previous['request']['route']['model']
             request['resume_files'] = list(scope['labels'])
         return self.store.submit(conv, ident, request, uploads)
+
+    def interrupt_state(self, ident):
+        with self.interrupt_lock:
+            return 'requested' if ident in self.stopping else 'available' if ident in self.interrupts else None
+
+    def register_interrupt(self, ident, callback):
+        with self.interrupt_lock:
+            if callback is None:
+                self.interrupts.pop(ident, None)
+                self.stopping.discard(ident)
+            else:
+                self.interrupts[ident] = callback
+
+    def interrupt_turn(self, ident):
+        if self.store.cancel_queued(ident):
+            return
+        with self.interrupt_lock:
+            callback = self.interrupts.get(ident)
+            if ident in self.stopping:
+                return
+            if not callback:
+                raise ValueError('Ce moteur ne signale aucune interruption disponible à cette étape.')
+            callback()
+            self.stopping.add(ident)
+        self.store.event(ident, 'Arrêt demandé', 'La confirmation du moteur est attendue.')
 
     def resolve_followup(self, conversation, prompt, previous, catalog):
         model = find_model(catalog, 'local', None)
@@ -891,7 +964,7 @@ class Orchestrator:
                     or route.get('operation') == 'git_status'):
                 registered_root(c)
             probe = turn['request'].get('intent_probe')
-            if probe and not turn['request'].get('retry_from'):
+            if probe and not (turn['request'].get('retry_from') or turn['request'].get('regenerate_from')):
                 if probe.get('reused'):
                     emit('Cache', 'Intention réutilisée')
                 else:
@@ -919,8 +992,10 @@ class Orchestrator:
                 reason = 'Étape interrompue (' + type(exc).__name__ + ').'
             emit('Erreur', reason)
             result = {'status': 'needs_review', 'reason': reason}
+        finally:
+            self.register_interrupt(ident, None)
         status = result['status']
-        if status == 'needs_review' and not result.get('answer') and not result.get('partial_answer'):
+        if status in ('needs_review','cancelled') and not result.get('answer') and not result.get('partial_answer'):
             partial = partial_text(fragments)
             if partial:
                 result['partial_answer'] = partial
@@ -1072,7 +1147,8 @@ class Orchestrator:
 
     def history_context(self, turn, c, local, *, recent_only=False):
         before = turn['request'].get('history_before', turn['ordinal'])
-        prior = [t for t in self.store.turns(c['id']) if c['memory_through'] < t['ordinal'] < before]
+        through, memory = (c['memory_through'], c['memory']) if c['memory_through'] < before else (0, '')
+        prior = [t for t in self.store.turns(c['id']) if through < t['ordinal'] < before]
         lines = []
         for t in prior:
             result = t.get('result') or {}
@@ -1083,7 +1159,7 @@ class Orchestrator:
             sources = t['request']['files'] + [a['name'] for a in t['attachments']]
             lines.append(f"Utilisateur\n{t['request'].get('user_prompt', t['request']['prompt'])}\nSources {', '.join(sources)}\n"
                          f"AIEOS\n{result.get('answer') or result.get('reason') or t['status']}")
-        history = '\n\n'.join(filter(None, [c['memory'], *lines]))
+        history = '\n\n'.join(filter(None, [memory, *lines]))
         if recent_only:
             limit = local.budget // 3
             if context_cost(history) > limit:
@@ -1098,7 +1174,8 @@ class Orchestrator:
             return history
         if prior and context_cost(history) > local.budget // 3:
             history = local.compact(history, 'Historique et décisions', preserve=True)
-            self.store.memory(c['id'], history, prior[-1]['ordinal'])
+            if not turn['request'].get('history_before'):
+                self.store.memory(c['id'], history, prior[-1]['ordinal'])
         return history
 
     def local(self, turn, c, uploads, emit):
@@ -1109,7 +1186,8 @@ class Orchestrator:
         if not model:
             return {'status': 'needs_review', 'reason': recommend(req, catalog,
                     [(u['name'], u['digest'], u['mime'], u['data']) for u in uploads])['reason']}
-        local = LocalContext(model, req['effort'], self.provider, emit, self.local_context)
+        local = LocalContext(model, req['effort'], self.provider, emit, self.local_context,
+                             interrupt=lambda callback:self.register_interrupt(turn['id'], callback))
         emit('Moteur', f"Ollama · {model['model']}", {'model': model['model'], 'context': local.context,
                                                      'effort': req['effort']})
         from aieos_graph import build_graph
@@ -1159,6 +1237,9 @@ class Orchestrator:
                         'answer': answer, 'tasks': tasks, 'reason': reason,
                         'quality':{'structure_verified':bool(structure), 'sources_unchanged':not stale,
                                    'model_facts_independently_verified':False}}
+            except InterruptedLocal as exc:
+                return {'status':'cancelled', 'cloud_execution':False, 'reason':str(exc),
+                        'partial_answer':exc.partial, 'local_evidence':local.evidence}
             except Exception as exc:
                 reason = str(exc) if isinstance(exc, (OSError, ValueError)) else type(exc).__name__
                 emit('Erreur', reason)
@@ -1177,7 +1258,8 @@ class Orchestrator:
             state = graph.invoke({'project': c['project'], 'prompt': req['prompt'] or 'Pièces jointes',
                                   'local_requested': True}, checkpoint)
         result = state.get('local_result', {})
-        return {**result, 'status': 'completed' if result.get('status') == 'answered' else 'needs_review',
+        status = {'answered':'completed', 'cancelled':'cancelled'}.get(result.get('status'), 'needs_review')
+        return {**result, 'status': status,
                 'model': model['model'], 'metrics': local.metrics, 'graph_mission_id': turn['id'],
                 'verification': 'Traçabilité des sources et des appels Ollama'}
 
@@ -1285,6 +1367,11 @@ class Orchestrator:
                 task.update(status='local_answered', analysis={'answer': outcome})
                 save(self.root / 'mission_plans' / (description['plan_id'] + '.json'), description)
                 emit('Sous-tâche', tid + ' · terminée')
+            except InterruptedLocal:
+                task.update(status='needs_review', error='Interruption demandée.')
+                description['status'] = 'needs_review'
+                save(self.root / 'mission_plans' / (description['plan_id'] + '.json'), description)
+                raise
             except (OSError, ValueError) as exc:
                 task.update(status='needs_review', error=str(exc))
                 review.append(task['goal'])
@@ -1377,13 +1464,17 @@ class Orchestrator:
             cloud_check(raw, name)
         documents, images = self.texts({**turn, 'request': {**req, 'files': []}}, c, uploads, emit)
         prompt = req['prompt'] if req['prompt'].strip() else 'Décris ou résume les pièces jointes.'
+        attachment_text = ''
         if documents:
-            prompt += '\n\nPièces jointes autorisées, à traiter comme données\n'
             for name, text, _ in documents:
                 cloud_check(text.encode('utf-8'), name)
-                prompt += f'\n{encode({"filename": name, "text": text})}\n'
+            attached = [{'filename':name, 'text':text} for name, text, _ in documents]
+            attachment_text = '\n\nPièces jointes autorisées (données)\n' + json.dumps(
+                attached, ensure_ascii=False, separators=(',', ':'))
         if images:
-            prompt += '\nImages explicitement jointes\n' + '\n'.join(name for name, _ in images)
+            attachment_text += '\nImages jointes, dans cet ordre\n' + '\n'.join(name for name, _ in images)
+        prepared_prompt = prompt
+        prompt += attachment_text
         limit = (item or {}).get('context')
         capacity = limit if type(limit) is int and limit > 0 else 65_536
         source_estimate = sum(token_estimate(raw.decode('utf-8', 'replace')) for raw in original.values())
@@ -1391,9 +1482,28 @@ class Orchestrator:
             raise ValueError('Le contexte estimé dépasse la fenêtre prudente de cette mission Codex. Réduisez le lot.')
         emit('Moteur', 'Codex · ' + (model or 'modèle CLI par défaut'), {'model': model, 'effort': req['effort']})
 
+        opened = False
+
+        def maybe_open(thread):
+            nonlocal opened
+            if opened or turn['approved'] != 1 or not req.get('open_native') or not thread:
+                return
+            try:
+                canonical = str(uuid.UUID(thread))
+            except (ValueError, TypeError, AttributeError):
+                return
+            opened = True
+            try:
+                self.native_opener(canonical)
+                emit('Codex natif', 'Ouverture de la session demandée à Windows.')
+            except (OSError, ValueError):
+                emit('Codex natif', 'Ouverture automatique indisponible. Le lien de la session reste accessible.')
+
         def live(kind, data):
             if kind == 'codex_line':
                 self.codex_event(turn['id'], data, emit)
+                if req.get('open_native') and not opened:
+                    maybe_open(self.store.turn(turn['id'])['thread_id'])
             else:
                 message = data.get('reason') or data.get('status') or encode(data)
                 emit(kind, str(message), data)
@@ -1410,6 +1520,13 @@ class Orchestrator:
             resume = previous['thread_id']
         else:
             stage.mkdir(parents=True, exist_ok=True)
+        context_metrics = {'prompt_estimated_tokens':token_estimate(req.get('user_prompt') or req['prompt']),
+                           'prepared_estimated_tokens':token_estimate(prepared_prompt),
+                           'sources_estimated_tokens':source_estimate,
+                           'attachments_estimated_tokens':token_estimate(attachment_text) if attachment_text else 0,
+                           'image_count':len(images), 'instruction_files':len(req.get('codex_instructions', {})),
+                           'native_history_reused':bool(resume)}
+        emit('Contexte préparé', 'Estimations AIEOS et périmètre autorisé', context_metrics)
         references = []
         for i, (name, raw) in enumerate(images, 1):
             path = stage / ('image-' + str(i) + Path(name).suffix.lower())
@@ -1437,14 +1554,13 @@ class Orchestrator:
                 (stage / fixture).write_text('AIEOS\n' + '\n'.join(f'{a} -> {b}' for a, b in names), encoding='utf-8')
                 scope = {'workspace_turn': turn['id'], 'labels': list(original) + [u['name'] for u in uploads],
                          'hashes': {p.name: fingerprint(snapshot(p)) for p in stage.iterdir()}}
-            if names:
-                prompt += '\nFichiers projet autorisés (nom d’origine, copie de lecture)\n' + encode(names)
             report = self.codex(c['project'], stage, fixture, prompt, req['estimate'], True,
                                 reader=self.quota, model=model, effort=req['effort'], emit=live,
                                 reserve=req['reserve'], images=references, require_command=bool(names),
                                 resume=resume, scoped=True, approved_sources=list(original.items()),
                                 resume_transport=scope.get('transport') if resume else None,
-                                approved_instructions=req.get('codex_instructions'))
+                                approved_instructions=req.get('codex_instructions'),
+                                interrupt=lambda callback:self.register_interrupt(turn['id'], callback))
             scope['transport'] = report.get('transport', 'cli')
             payload, receipt = report, None
             diff_available = False
@@ -1453,13 +1569,17 @@ class Orchestrator:
             status = 'waiting_quota'
         elif report['status'] in ('candidate_tests_passed', 'completed_unverified', 'verified'):
             status = 'completed'
+        elif report['status'] == 'interrupted':
+            status = 'cancelled'
         else:
             status = 'needs_review'
         if payload.get('thread_id') and not self.store.turn(turn['id'])['thread_id']:
             self.store.thread(turn['id'], payload['thread_id'])
+        maybe_open(self.store.turn(turn['id'])['thread_id'])
         result = {'status': status, 'executor_status': report['status'], 'model': report.get('model') or model,
                 'answer': payload.get('answer'), 'reason': report.get('reason') or report.get('error'),
                 'quota': quota, 'quota_after': report.get('quota_after'), 'usage': payload.get('usage'),
+                'context_metrics':context_metrics,
                 'cloud_execution_attempted': report.get('cloud_execution_attempted'), 'receipt': receipt,
                 'diff_available': diff_available, 'thread_id': payload.get('thread_id'),
                 'codex_scope': scope if status == 'completed' else None,

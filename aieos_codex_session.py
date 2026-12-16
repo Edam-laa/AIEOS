@@ -81,7 +81,8 @@ def metadata_guard(config):
         raise ValueError('La configuration effective ne confirme pas le périmètre sans outils.')
 
 
-def text_session(executable, stage, prompt, model, effort, images, resume, emit, *, instructions=None):
+def text_session(executable, stage, prompt, model, effort, images, resume, emit, *, instructions=None,
+                 interrupt=None):
     """Send approved data as inputs. Scripts and filesystem tools have no environment."""
     result = {'status':'blocked', 'cloud_execution_attempted':False, 'transport':'app_server'}
     try:
@@ -126,11 +127,23 @@ def text_session(executable, stage, prompt, model, effort, images, resume, emit,
             pending = []
             accepted = response(3, pending.append) or {}
             turn_id = (accepted.get('turn') or {}).get('id')
+            if interrupt and isinstance(turn_id, str) and turn_id:
+                def stop():
+                    try:
+                        send({'id':4, 'method':'turn/interrupt', 'params':{'threadId':thread_id, 'turnId':turn_id}})
+                    except QuotaProbeError as exc:
+                        raise ValueError('Le canal Codex a fermé avant la demande d’arrêt.') from exc
+
+                interrupt(stop)
             deltas = {}
             last_emit = None
             emit('Périmètre Codex', {'status':'accepted','reason':'Tour accepté sans environnement d’exécution'})
             while True:
                 message = pending.pop(0) if pending else receive()
+                if message.get('id') == 4 and message.get('error'):
+                    if interrupt:
+                        interrupt(None)
+                    emit('Arrêt refusé', {'reason':'Codex a refusé la demande d’arrêt.'})
                 name = message.get('method')
                 data = message.get('params') or {}
                 if data.get('threadId') != thread_id:
@@ -167,9 +180,16 @@ def text_session(executable, stage, prompt, model, effort, images, resume, emit,
                 elif name == 'turn/completed':
                     if turn_id and data['turn'].get('id') != turn_id:
                         continue
+                    if data['turn']['status'] == 'interrupted':
+                        for key, chunk in deltas.items():
+                            emit('codex_line', json.dumps({'type':'item.agent_message.delta','item_id':key,'delta':chunk}))
+                        return dict(result, status='interrupted', reason='Interruption confirmée par Codex.')
                     if data['turn']['status'] != 'completed' or not result.get('answer'):
                         raise ValueError('Le tour Codex s’est terminé sans réponse exploitable.')
                     return dict(result,status='completed_unverified')
     except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired, QuotaProbeError) as exc:
         return dict(result,status='needs_review' if result['cloud_execution_attempted'] else 'blocked',
                     reason=str(exc) if isinstance(exc,(ValueError,QuotaProbeError)) else type(exc).__name__)
+    finally:
+        if interrupt:
+            interrupt(None)
