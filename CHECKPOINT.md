@@ -1,5 +1,11 @@
 # Checkpoint technique AIEOS
 
+## Évaluation Build vs Reuse
+
+Base 438f34bf5742ab817e56c0834a29d9c94df2966a. Le [rapport Build vs Reuse](BUILD_VS_REUSE.md) consigne les versions, licences, mesures et décisions. OpenCode 2.5.1 a été testé à part avec Nemotron dans MXC et un relais Ollama local. Son édition sur copie a passé deux tests indépendants, mais les huit commandes du premier passage ont dépassé leur délai de sortie. Il reste à l’étape du banc d’essai. AIEOS a validé six cas sur huit sur le dépôt de contrôle.
+
+Semantic Router, Aider et RouteLLM ne sont pas des dépendances produit. Les expérimentations réutilisent leurs méthodes sur un corpus bilingue et un dépôt fictif. Le comparateur apparié prépare les mesures AIEOS/Codex sans lancer d’inférence cloud. La suite de non-régression compte 167 tests réussis.
+
 ## Correction du routage conversationnel
 
 Base `fa579259138953ec04f8134c01e61b72b32113a3`. Le correctif local `AIEOS_conversation_fix.patch` traitait quelques formulations exactes, tandis que l’aperçu web lançait encore la recherche de fichiers. L’intention est maintenant évaluée avant la sélection. L’aperçu travaille sur le message et les fichiers déjà sélectionnés. La recherche dans le dépôt commence à l’envoi si la demande en a besoin.
