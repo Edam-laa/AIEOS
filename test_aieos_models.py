@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import contextmanager
 from unittest.mock import patch
 
 import aieos_codex
@@ -122,6 +123,7 @@ for line in sys.stdin:
             return subprocess.CompletedProcess(args,0,'{"type":"turn.completed"}\n','')
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{},clear=True), \
              patch.object(aieos_codex,'native_mode',return_value='unelevated'), \
+             patch('aieos_codex_session.mcp_inventory',return_value={}), \
              patch.object(aieos_coding,'ROOT',Path(tmp)):
             root = Path(tmp)
             (root/'main.py').write_text('ABC\n')
@@ -135,6 +137,43 @@ for line in sys.stdin:
             self.assertEqual(args[args.index('--sandbox')+1],sandbox)
             self.assertEqual(args[args.index('--model')+1],'demo-cloud')
             self.assertIn('model_reasoning_effort="high"',args)
+
+    def test_mcp_isolation_rebuilds_transports_without_credentials(self):
+        from aieos_codex_session import disabled_mcp_flags
+        entries = {'demo-http':{'enabled':True,'url':'https://example.invalid/TEXT_TO_KEEP_PRIVATE'},
+                   'demo-stdio':{'enabled':True,'command':'TEXT_TO_KEEP_PRIVATE',
+                                 'env':{'KEY':'TEXT_TO_KEEP_PRIVATE'}}}
+        calls, requests = [], []
+
+        @contextmanager
+        def config_only(args, timeout, **options):
+            calls.append(args)
+            state = entries if len(calls) == 1 else {name:{**entry,'enabled':False} for name,entry in entries.items()}
+            yield requests.append, lambda _: {'config':{'mcp_servers':state}}, None
+
+        with patch('aieos_codex_session.app_server',side_effect=config_only):
+            flags = disabled_mcp_flags('codex','.')
+        self.assertIn('enabled=false,url=',flags[1])
+        self.assertIn('enabled=false,command=',flags[1])
+        self.assertNotIn('TEXT_TO_KEEP_PRIVATE',str(calls))
+        self.assertEqual(calls[1][-3:], [*flags,'app-server'])
+        self.assertEqual([r['method'] for r in requests],['config/read','config/read'])
+
+        active = {name:(True,kind) for name,kind in (('demo-stdio','stdio'),('demo-http','streamable_http'))}
+        with patch('aieos_codex_session.mcp_inventory',return_value=active):
+            with self.assertRaisesRegex(ValueError,'désactivation'):
+                disabled_mcp_flags('codex','.')
+
+    def test_mcp_inventory_masks_native_configuration_errors(self):
+        from aieos_codex_session import disabled_mcp_flags, metadata_guard
+        from codex_quota import QuotaProbeError
+        with patch('aieos_codex_session.app_server',side_effect=QuotaProbeError('invalid transport TEXT_TO_KEEP_PRIVATE')):
+            with self.assertRaises(ValueError) as error:
+                disabled_mcp_flags('codex','.')
+        self.assertNotIn('TEXT_TO_KEEP_PRIVATE',str(error.exception))
+        for servers in ({'unexpected':{'enabled':True}}, {'unexpected':{}}, ['malformed']):
+            with self.assertRaisesRegex(ValueError,'MCP'):
+                metadata_guard({'config':{'mcp_servers':servers}})
 
     def test_observed_only(self):
         raw = json.dumps({'type':'item.completed','item':{'type':'command_execution',

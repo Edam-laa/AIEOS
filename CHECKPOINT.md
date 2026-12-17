@@ -1,5 +1,26 @@
 # Checkpoint technique AIEOS
 
+## Isolation MCP des processus Codex — décembre 2026
+
+Base `05db401a52224243c541a94d683953d4b0da8bf3`. Le premier essai MXC sur la fixture de tarification a atteint le Coding Executor, puis Codex a refusé la configuration avec `invalid transport` avant la création d’un tour. Les originaux et la copie sont restés intacts.
+
+### Cause reproduite
+
+Avec le binaire Windows Codex 0.166.0 et un profil synthétique mixte HTTP/stdio, `exec --ignore-user-config` rejette l’ancienne table contenant seulement `enabled=false`. Une surcharge du seul champ `enabled` échoue également sur ce parcours. Dans App Server, qui conserve la couche utilisateur, les champs de transport sont hérités. Une table `mcp_servers={}` y conserve les deux serveurs actifs. Ces observations concordent avec les anomalies de validation de définitions partielles signalées en amont. [Surcharges CLI et recap](https://github.com/openai/codex/issues/53087) · [Validation d’un profil partiel](https://github.com/openai/codex/issues/63222) · [Ordre de fusion et configuration projet](https://github.com/openai/codex/issues/13076)
+
+Une sonde témoin a aussi mesuré huit requêtes HTTP locales lors de `mcp list --json` avec un serveur synthétique actif. Aucune requête lors de `config/read` sur le même profil sans démarrer de session. Le prévol AIEOS utilise exclusivement `config/read` pour cet inventaire.
+
+### Correction et preuves
+
+Le prévol lit la configuration effective via App Server avant toute création de session. Il dérive seulement le nom et le type de transport des entrées. Il produit une surcharge par processus avec des définitions complètes, inertes et désactivées. Les valeurs de transport d’origine, les en-têtes et les secrets restent absents des arguments et des rapports. Une deuxième lecture native bloque l’exécution si un serveur reste actif, apparaît entre les deux lectures ou présente un transport inconnu. La session App Server vérifie encore son propre état effectif avant de démarrer une session. Le Coding Executor, la lecture par CLI et la sonde historique utilisent le même prévol. Les erreurs brutes de configuration sont masquées.
+
+- Prévol natif sur quatre fixtures : aucun serveur, HTTP, stdio et mixte. La CLI corrigée a chargé la configuration puis s’est arrêtée sur une session de reprise inexistante. Aucun événement de tour. App Server a également ouvert une session synthétique éphémère sans démarrer de tour. Les témoins ont relevé zéro requête HTTP et zéro lancement stdio avec le correctif.
+- Prévol natif avec la configuration installée : toutes les entrées effectives étaient désactivées par la surcharge. Aucun nom de serveur installé, URL ou secret n’a été conservé dans les résultats.
+- Prévol MXC sur la fixture : lectures et écritures autorisées dans la copie, refus hors copie, deux tests rouges sur le défaut et deux tests verts sur la référence, originaux intacts. Aucun changement du profil MXC.
+- Suite hors ligne : 187 tests réussis, dont les 184 existants. Trois régressions couvrent les transports inertes, le masquage des erreurs et l’arrêt du Coding Executor avant `exec` si le prévol échoue.
+
+La commande `python -B benchmarks/mcp_preflight.py --installed` refait les vérifications sans tour de modèle et compare l’empreinte du fichier global sans l’afficher. Le prévol confirme le chargement et la configuration effective. Il ne valide pas un tour cloud de bout en bout. Le prochain tour MXC et la publication exigent des autorisations distinctes.
+
 ## V1.1 — Mémoire de projet et acceptation locale — 17 décembre 2026
 
 Base `ea9366423012c70cb38e45ae52a238caf33016ec`. **GO pour l’usage quotidien local supervisé.** La validation de bout en bout du développement Codex sous MXC et le pilote cloud restent en attente d’autorisations distinctes.

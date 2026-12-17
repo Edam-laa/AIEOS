@@ -901,7 +901,8 @@ class ConversationsTest(unittest.TestCase):
             return aieos_coding.run(*args,**options,runner=simulate_cli,finder=lambda _: 'fake',
                                     mode_reader=lambda: 'elevated')
 
-        with self.running(), patch.dict('os.environ',{'OPENAI_API_KEY':'','CODEX_API_KEY':''}):
+        with self.running(), patch.dict('os.environ',{'OPENAI_API_KEY':'','CODEX_API_KEY':''}), \
+             patch('aieos_codex_session.mcp_inventory',return_value={}):
             self.server.orchestrator.coding = coding
             conv = self.conversation()
             turn = self.turn(conv, 'Corrige la constante', files=['module.py'], tests=['test_module.py'], estimate=5)
@@ -993,7 +994,7 @@ class DocumentTest(unittest.TestCase):
                 patch('aieos_codex_session.supports_no_environment',return_value=True),
                 patch('aieos_codex_session.app_server',simulated),
                 patch('aieos_codex_session.instruction_scope',return_value={}),
-                patch('aieos_dashboard.capability_inventory',return_value={'mcp_configured':[]}),
+                patch('aieos_codex_session.mcp_inventory',return_value={}),
             ):
                 result = text_session(sys.executable,root,'Données approuvées','demo','low',[],None,
                                       lambda *parts: events.append(parts))

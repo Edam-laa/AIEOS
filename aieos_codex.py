@@ -143,10 +143,19 @@ def probe(approved=False, reader=read_quota, runner=subprocess.run, finder=None)
         if decision['status'] != 'candidate_only':
             report.update(status='blocked', reason=decision['reason'])
             return report
+        from aieos_codex_session import disabled_mcp_flags, restricted_flags
+        try:
+            flags = disabled_mcp_flags(exe,tmp)
+        except ValueError as exc:
+            report.update(status='blocked',reason=str(exc),mcp_preflight='blocked')
+            return report
+        report['mcp_preflight'] = 'passed'
         report['cloud_execution_attempted'] = True
         start = time.monotonic()
         try:
-            proc = runner(command(exe, windows_mode),cwd=tmp,stdin=subprocess.DEVNULL,capture_output=True,
+            args = command(exe, windows_mode)
+            args[-1:-1] = [*restricted_flags(),*flags]
+            proc = runner(args,cwd=tmp,stdin=subprocess.DEVNULL,capture_output=True,
                           text=True,encoding='utf-8',errors='replace',timeout=120)
             report.update(parse_events(proc.stdout,expected,proc.returncode))
             if 'blocked by policy' in ((proc.stdout or '')+' '+(proc.stderr or '')).lower():
@@ -404,7 +413,7 @@ def run_mission(project, root, filename, prompt, estimate, approved=False, expec
             'If blocked, report the specific error and stop. Task: '+prompt)
     if expect_first_line:
         task += '\nFor independent verification, read the reference file and return exactly its first line, without Markdown or explanation.'
-    from aieos_codex_session import disabled_mcp_flags, restricted_flags, text_session, verify_instructions
+    from aieos_codex_session import disabled_mcp_flags, restricted_flags, safe_codex_stderr, text_session, verify_instructions
     if scoped:
         verify_instructions(approved_instructions or {})
     if app_server_turn:
@@ -430,8 +439,11 @@ def run_mission(project, root, filename, prompt, estimate, approved=False, expec
     args = ([exe,'-a','never','exec','--json','--ignore-user-config','--skip-git-repo-check',*flags]
             if scoped else command(exe,mode)[:-1])
     args += restricted_flags()
-    if scoped:
-        args += disabled_mcp_flags(root)
+    try:
+        args += disabled_mcp_flags(exe,root)
+    except ValueError as exc:
+        return dict(report,status='blocked',reason=str(exc),mcp_preflight='blocked')
+    report['mcp_preflight'] = 'passed'
     args += codex_flags(model, effort)
     if resume:
         try:
@@ -446,7 +458,8 @@ def run_mission(project, root, filename, prompt, estimate, approved=False, expec
     try:
         proc=stream_turn(args,task,root,300 if emit else 180,runner,emit)
         report.update(mission_events(proc.stdout or '',proc.returncode,expected,require_command=require_command))
-        if proc.stderr and report['status']=='needs_review': report['stderr_excerpt']=proc.stderr[-1200:]
+        if proc.stderr and report['status']=='needs_review':
+            report['stderr_excerpt']=safe_codex_stderr(proc.stderr)[-1200:]
     except (OSError,ValueError,subprocess.TimeoutExpired):
         report.update(status='interrupted_or_failed',reason='No automatic retry; inspect execution before retrying')
     finally:
@@ -516,7 +529,8 @@ class Tests(unittest.TestCase):
             if 'login' in args: return subprocess.CompletedProcess(args,0,'Logged in using ChatGPT','')
             marker=(Path(kwargs['cwd'])/'mission.txt').read_text().strip()
             return subprocess.CompletedProcess(args,0,self.events(marker),'')
-        with patch.dict(os.environ,{},clear=True), patch(__name__+'.read_windows_mode', return_value='unelevated'):
+        with patch.dict(os.environ,{},clear=True), patch(__name__+'.read_windows_mode', return_value='unelevated'), \
+             patch('aieos_codex_session.mcp_inventory',return_value={}):
             r=probe(True,lambda:example(80,79),run,lambda _: 'codex')
             self.assertEqual(r['status'],'verified'); self.assertTrue(r['fixture_unchanged'])
 
@@ -539,7 +553,9 @@ class Tests(unittest.TestCase):
         self.assertEqual(run.call_count,1)
     def test_mission_full_mock(self):
         from unittest.mock import patch
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{},clear=True), patch(__name__+'.native_mode',return_value='unelevated'):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{},clear=True), \
+             patch(__name__+'.native_mode',return_value='unelevated'), \
+             patch('aieos_codex_session.mcp_inventory',return_value={}):
             root=Path(tmp); (root/'README.md').write_text('ABC\n',encoding='utf-8')
             def run(args,**kw):
                 if 'login' in args: return subprocess.CompletedProcess(args,0,'Logged in using ChatGPT','')

@@ -278,11 +278,16 @@ def run(project, root, edits, tests, includes, prompt, estimate, approved=False,
             args = [exe,'-a','never','exec','--json','--ignore-user-config','--skip-git-repo-check']
             args += flags if flags else ['--sandbox','workspace-write','-c','windows.sandbox='+json.dumps(mode),
                                          '-c','sandbox_workspace_write.network_access=false']
-            from aieos_codex_session import disabled_mcp_flags, restricted_flags, verify_instructions
+            from aieos_codex_session import disabled_mcp_flags, restricted_flags, safe_codex_stderr, verify_instructions
             args += restricted_flags()
             if scoped:
                 verify_instructions(approved_instructions or {})
-                args += disabled_mcp_flags(stage)
+            try:
+                args += disabled_mcp_flags(exe,stage)
+            except ValueError as exc:
+                report.update(status='blocked', reason=str(exc), mcp_preflight='blocked')
+                return report,path
+            report['mcp_preflight'] = 'passed'
             from aieos_models import codex_flags
             from aieos_codex import stream_turn
             image_flags = [part for path in images for part in ('--image', str(path))]
@@ -291,7 +296,7 @@ def run(project, root, edits, tests, includes, prompt, estimate, approved=False,
             report.update(status='running',cloud_execution_attempted=True); save(path,report)
             p=stream_turn(args,task,stage,300,runner,emit)
             report['codex']=trace(p.stdout or '',p.returncode)
-            if p.stderr: report['codex_stderr']=p.stderr[-1500:]
+            if p.stderr: report['codex_stderr']=safe_codex_stderr(p.stderr)[-1500:]
             tr=report['codex']
             if tr['returncode']!=0 or not tr['turn_completed'] or tr['error_event']:
                 report.update(status='needs_review',reason='Codex turn unsuccessful; no automatic retry')
@@ -332,6 +337,9 @@ class Tests(unittest.TestCase):
         t=tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.root=Path(t.name).resolve()
         (self.root/'main.py').write_text('x=1\n'); (self.root/'test_main.py').write_text('import unittest\n')
         self.calls=[]
+        inventory = patch('aieos_codex_session.mcp_inventory',return_value={})
+        inventory.start()
+        self.addCleanup(inventory.stop)
     def fake(self,args,**kw):
         self.calls.append(args); cwd=Path(kw['cwd'])
         if 'login' in args: return subprocess.CompletedProcess(args,0,'Logged in using ChatGPT','')
@@ -350,6 +358,16 @@ class Tests(unittest.TestCase):
         r,p=self.go(); self.assertEqual(r['status'],'candidate_tests_passed'); self.assertTrue(r['originals_unchanged']); self.assertEqual((self.root/'main.py').read_text(),'x=1\n'); self.assertTrue((p.parent/'changes.diff').is_file()); self.assertEqual(json.loads(p.read_text()),r)
     def test_quota_denial(self):
         r,_=self.go(admit=lambda _: {'status':'quota_blocked'}); self.assertEqual(r['status'],'blocked'); self.assertFalse(r['cloud_execution_attempted']); self.assertEqual(len(self.calls),2)
+    def test_mcp_preflight_failure_prevents_exec(self):
+        def fake(args, **kw):
+            if 'exec' in args:
+                self.fail('MCP preflight failure must prevent exec')
+            return self.fake(args,**kw)
+        with patch('aieos_codex_session.mcp_inventory',side_effect=ValueError('Prévol MCP bloqué.')):
+            report,_ = self.go(runner=fake)
+        self.assertEqual(report['status'],'blocked')
+        self.assertEqual(report['mcp_preflight'],'blocked')
+        self.assertFalse(report['cloud_execution_attempted'])
     def test_protected_test(self):
         def fake(args,**kw):
             p=self.fake(args,**kw)

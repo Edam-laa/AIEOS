@@ -22,11 +22,48 @@ def restricted_flags(*, shell=True):
                     '-c','shell_environment_policy.ignore_default_excludes=false']
 
 
-def disabled_mcp_flags(root):
-    from aieos_dashboard import capability_inventory
-    servers = capability_inventory(root)['mcp_configured']
-    entries = ','.join(f'{json.dumps(item["name"], ensure_ascii=False)}={{enabled=false}}' for item in servers)
-    return ['-c','mcp_servers={'+entries+'}']
+def mcp_inventory(executable, root, flags=()):
+    """Read effective config before creating a thread. MCP list can perform OAuth discovery."""
+    try:
+        args = [executable,*restricted_flags(shell=False),*flags,'app-server']
+        with app_server(args,15,cwd=root,experimental=True) as (send,response,_):
+            send({'id':1,'method':'config/read','params':{'cwd':str(root),'includeLayers':False}})
+            items = response(1)['config'].get('mcp_servers',{})
+        if not isinstance(items,dict):
+            raise ValueError
+        servers = {}
+        for name,item in items.items():
+            enabled = item['enabled']
+            command, url = item.get('command'), item.get('url')
+            if (not isinstance(name,str) or not name or type(enabled) is not bool
+                    or bool(command) == bool(url)
+                    or not isinstance(command or url,str)):
+                raise ValueError
+            servers[name] = (enabled, 'stdio' if command else 'streamable_http')
+        return servers
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError, QuotaProbeError):
+        raise ValueError('Le prévol MCP n’a pas pu lire la configuration effective de Codex.') from None
+
+
+def disabled_mcp_flags(executable, root):
+    servers = mcp_inventory(executable,root)
+    # The exec transport ignores the user layer and must parse each definition on its own.
+    # Preserve only the transport type, using inert values supplied by AIEOS.
+    inert = {'stdio':'command="aieos-disabled-mcp"',
+             'streamable_http':'url="http://127.0.0.1:1/aieos-disabled-mcp"'}
+    entries = ','.join(f'{json.dumps(name,ensure_ascii=False)}={{enabled=false,{inert[kind]}}}'
+                       for name,(_,kind) in sorted(servers.items()))
+    flags = ['-c','mcp_servers={'+entries+'}']
+    effective = mcp_inventory(executable,root,flags)
+    if effective != {name:(False,kind) for name,(_,kind) in servers.items()}:
+        raise ValueError('Le prévol MCP ne confirme pas la désactivation de tous les serveurs.')
+    return flags
+
+
+def safe_codex_stderr(stderr):
+    if stderr and any(word in stderr.lower() for word in ('config.toml','mcp_servers','invalid transport')):
+        return 'Codex a signalé une erreur de configuration. Le diagnostic brut reste masqué.'
+    return stderr
 
 
 def instruction_scope():
@@ -72,8 +109,9 @@ def supports_no_environment(executable, _mtime):
 
 def metadata_guard(config):
     values = config['config']
-    servers = values.get('mcp_servers') or {}
-    if any(not isinstance(server, dict) or server.get('enabled', True) for server in servers.values()):
+    servers = values.get('mcp_servers', {})
+    if (not isinstance(servers,dict)
+            or any(not isinstance(server,dict) or server.get('enabled') is not False for server in servers.values())):
         raise ValueError('Des serveurs MCP restent actifs dans la configuration effective.')
     features = values.get('features') or {}
     required = ('apps','plugins','hooks','multi_agent','multi_agent_v2','shell_tool')
@@ -88,7 +126,7 @@ def text_session(executable, stage, prompt, model, effort, images, resume, emit,
     try:
         if not supports_no_environment(executable, Path(executable).stat().st_mtime_ns):
             raise ValueError('Cette version de Codex ne confirme pas la désactivation de l’environnement.')
-        args = [executable,*restricted_flags(shell=False),*disabled_mcp_flags(stage),
+        args = [executable,*restricted_flags(shell=False),*disabled_mcp_flags(executable,stage),
                 '-c','model_provider="openai"','app-server']
         stage = str(Path(stage).resolve())
         with app_server(args,300,cwd=stage,experimental=True) as (send,response,receive):
