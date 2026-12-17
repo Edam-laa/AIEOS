@@ -131,7 +131,7 @@ def rank_graph(entries, query):
     return sorted(ranks,key=lambda name:(-ranks[name],name))
 
 
-def contexts():
+def contexts(nested=False):
     queries = (
         ("Où est la fonction compute_total ?",{"pricing.py"}),
         ("Quelles dépendances utilise checkout ?",{"service.py","pricing.py"}),
@@ -143,6 +143,21 @@ def contexts():
     with tempfile.TemporaryDirectory(prefix="aieos-context-") as folder:
         root = Path(folder)/"fixture"
         materialize(root)
+        if nested:
+            (root/"catalogue").mkdir()
+            (root/"catalogue"/"__init__.py").write_text("", encoding="utf-8")
+            (root/"catalogue"/"rates.py").write_text("def quote_kwh(units): return units * 4\n", encoding="utf-8")
+            (root/"catalogue"/"invoice.py").write_text(
+                "from .rates import quote_kwh\n\ndef issue_invoice(units): return quote_kwh(units)\n", encoding="utf-8")
+            (root/"billing.py").write_text(
+                "from catalogue.invoice import issue_invoice\n\ndef bill_household(units): return issue_invoice(units)\n",
+                encoding="utf-8")
+            queries = (
+                ("Trouve quote_kwh et son calcul", {"catalogue/rates.py"}),
+                ("Explique les dépendances de issue_invoice", {"catalogue/invoice.py","catalogue/rates.py"}),
+                ("Follow bill_household from billing through the invoice to the tariff",
+                 {"billing.py","catalogue/invoice.py","catalogue/rates.py"}),
+            )
         (root/"glossary.py").write_text("# compute_total checkout display_amount test_product\n",encoding="utf-8")
         (root/"internal.py").write_text("def compute_total(): pass\n",encoding="utf-8")
         (root/".gitignore").write_text("internal.py\n",encoding="utf-8")
@@ -161,6 +176,7 @@ def contexts():
                 assert "internal.py" not in found
                 matches = len(set(found)&expected)
                 item[name] = {"files":found,"recall_at_3":matches/len(expected),"precision_at_3":matches/3,
+                              "source_bytes":sum((root/name).stat().st_size for name in found),
                               "ms":round((time.perf_counter()-start)*1000,2)}
             rows.append(item)
     return {"graph_build_ms":round(build_ms,2),"rows":rows,
@@ -171,4 +187,4 @@ def contexts():
 
 
 if __name__ == "__main__":
-    print(json.dumps({"routing":routing(),"context":contexts()},ensure_ascii=True,indent=2))
+    print(json.dumps({"routing":routing(),"flat":contexts(),"nested":contexts(nested=True)},ensure_ascii=True,indent=2))

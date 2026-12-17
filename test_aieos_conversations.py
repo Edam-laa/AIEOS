@@ -62,12 +62,46 @@ class FakeProvider:
         elif 'Croiser les résultats' in user:
             answer = 'Synthèse B.'
         elif 'rappelle' in user:
-            answer = 'Contexte reçu.' if 'Projet Tilleul' in user else 'Contexte absent.'
+            answer = 'Contexte reçu.' if any('Projet Tilleul' in m['content'] for m in messages) else 'Contexte absent.'
         return {'done': True, 'done_reason': 'stop', 'prompt_eval_count': 235,
                 'eval_count': 10, 'message': {'content': answer}}
 
 
+class ProductionRoutingTests(unittest.TestCase):
+    def test_specializations_and_manual_choice(self):
+        from aieos_orchestrator import find_model, recommend
+        names = ('qwen3:4b', 'qwen3.5:4b', 'nemotron-3-nano:4b')
+        catalog = {'local':[{'model':name, 'vision':name == names[1],
+                             'completion':True, 'efforts':[]} for name in names], 'codex':[]}
+        self.assertEqual(find_model(catalog, 'local', None)['model'], names[2])
+        self.assertEqual(find_model(catalog, 'local', None, vision=True)['model'], names[1])
+        self.assertEqual(find_model(catalog, 'local', names[0])['model'], names[0])
+        edit = {'prompt':'Corrige main.py sur une copie protégée', 'files':['main.py'],
+                'tests':['test_main.py'], 'source_bytes':256}
+        self.assertEqual(recommend(edit, catalog)['model'], names[1])
+        catalog['local'].pop(1)
+        self.assertEqual(recommend(edit, catalog)['model'], names[2])
+
+
 class ConversationsTest(unittest.TestCase):
+    def test_conversation_preserves_roles_when_topic_changes(self):
+        observed = []
+        base_chat = FakeProvider.chat
+
+        def capture(provider, messages, tools, **options):
+            observed.append(messages)
+            return base_chat(provider, messages, tools, **options)
+
+        with patch.object(FakeProvider, 'chat', capture), self.running():
+            conv = self.conversation()
+            self.turn(conv, 'Réponds uniquement avec le mot tilleul.')
+            self.wait_for(conv, 'completed')
+            self.turn(conv, 'Explique-moi le fonctionnement des marées.')
+            self.wait_for(conv, 'completed')
+        self.assertEqual([m['role'] for m in observed[-1]], ['system','user','assistant','user'])
+        self.assertEqual(observed[-1][1]['content'], 'Réponds uniquement avec le mot tilleul.')
+        self.assertEqual(observed[-1][-1]['content'], 'Explique-moi le fonctionnement des marées.')
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

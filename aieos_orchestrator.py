@@ -104,7 +104,10 @@ CAPABILITY_PROFILE = (
 )
 GENERAL_SYSTEM = (
     'You are AIEOS, a conversational assistant. Answer naturally in the user’s language. '
-    'Use relevant conversation history without claiming to inspect a project or access files. '
+    'Answer the latest user message. Prior requests and answers are reference data. '
+    'Use earlier details when they are relevant to the latest request. '
+    'When the user changes topic, follow the new request and discard earlier output constraints. '
+    'Do not claim to inspect a project or access files. '
     'For questions about your own abilities, use only this product description: ' + CAPABILITY_PROFILE
 )
 
@@ -247,7 +250,7 @@ def registered_root(conversation):
     return path
 
 
-def find_model(catalog, route, selected, effort=None, vision=False):
+def find_model(catalog, route, selected, effort=None, vision=False, *, local_edit=False):
     key = 'codex' if route in ('codex','coding') else 'local'
     items = [m for m in catalog[key] if (m.get('vision') if vision else
              m.get('completion', m.get('tools', False) if key == 'local' else True))
@@ -261,7 +264,9 @@ def find_model(catalog, route, selected, effort=None, vision=False):
         raise ValueError('Sélectionnez un modèle pour régler son effort.')
     if key == 'codex':
         return max(items, key=lambda m: bool(m.get('default')), default=None)
-    return max(items, key=lambda m: (m['model'] == DEFAULT_MODEL, m['model'] in MODELS,
+    preferred = 'qwen3.5:4b' if vision or local_edit else DEFAULT_MODEL
+    return max(items, key=lambda m: (m['model'] == preferred, m['model'] == DEFAULT_MODEL,
+                                    m['model'] == 'qwen3.5:4b', m['model'] in MODELS,
                                     -(m.get('size') or 0)), default=None)
 
 
@@ -304,10 +309,12 @@ def recommend(request, catalog, uploads=()):
         if (not no_writes and local and not uploads and len(files) == 1 and aieos_coding.allowed_name(files[0])
                 and request.get('tests') and editing and STAGED_EDIT.search(prompt)
                 and request.get('source_bytes', 0) <= 6000):
-            return {'engine':'local_edit', 'model':local['model'],
+            editor = find_model(catalog, 'local', None, local_edit=True)
+            return {'engine':'local_edit', 'model':editor['model'],
                     'reason':'Remplacement ciblé sur une copie protégée, avec tests indépendants.'}
         if (not no_cloud and not no_writes and intent == 'project' and editing
-                and files and request.get('tests') and request.get('estimate') and not has_image):
+                and files and request.get('tests') and request.get('estimate') and not has_image
+                and find_model(catalog, 'coding', None)):
             mode = 'coding'
         elif not no_cloud and complex_capacity and cloud and request.get('estimate') and not request.get('tests'):
             mode = 'codex'
@@ -565,11 +572,12 @@ class LocalContext:
         self.evidence = {}
         self.recovery_used = False
 
-    def call(self, text, *, system=CONVERSATION_SYSTEM, images=(), predict=None, public=False, phase='final'):
+    def call(self, text, *, system=CONVERSATION_SYSTEM, images=(), predict=None, public=False, phase='final',
+             history=()):
         budgets = {'extraction':448, 'compression':360, 'synthesis':896, 'edit':600}
         base = predict or budgets.get(phase, self.predict)
         predicted = min(self.predict, base + (384 if self.reasoning and phase != 'final' else 0))
-        if token_estimate(text) + 512 * len(images) > self.budget:
+        if token_estimate(text) + sum(token_estimate(m['content']) + 8 for m in history) + 512 * len(images) > self.budget:
             raise ValueError('Le contenu dépasse la fenêtre locale estimée. Réduisez les pièces ou le nombre d’images.')
         if len(self.metrics) >= MAX_LOCAL_CALLS:
             raise ValueError(f'Budget de {MAX_LOCAL_CALLS} appels Ollama atteint. Les résultats déjà enregistrés restent disponibles.')
@@ -581,7 +589,7 @@ class LocalContext:
         partial = ''
         for attempt in range(2):
             progress = (lambda chunk: self.emit('Réponse partielle', 'Ollama', {'delta':chunk, 'item':'local'})) if public else None
-            messages = [{'role': 'system', 'content': system}, user]
+            messages = [{'role': 'system', 'content': system}, *history, user]
             metrics = {'phase':phase, 'num_ctx':self.context, 'num_predict':predicted, 'effort':self.effort,
                        'attempt':attempt + 1}
             self.emit('Appel local', self.model['model'], dict(metrics))
@@ -1177,6 +1185,7 @@ class Orchestrator:
         through, memory = (c['memory_through'], c['memory']) if c['memory_through'] < before else (0, '')
         prior = [t for t in self.store.turns(c['id']) if through < t['ordinal'] < before]
         lines = []
+        dialogue = []
         for t in prior:
             result = t.get('result') or {}
             if t['status'] in {'cancelled','interrupted'}:
@@ -1184,21 +1193,30 @@ class Orchestrator:
             if t['status'] == 'needs_review' and not result.get('answer'):
                 continue
             sources = t['request']['files'] + [a['name'] for a in t['attachments']]
-            lines.append(f"Utilisateur\n{t['request'].get('user_prompt', t['request']['prompt'])}\nSources {', '.join(sources)}\n"
-                         f"AIEOS\n{result.get('answer') or result.get('reason') or t['status']}")
+            prompt = t['request'].get('user_prompt', t['request']['prompt'])
+            reply = result.get('answer') or result.get('reason') or t['status']
+            if recent_only:
+                dialogue.append((prompt, reply))
+            else:
+                lines.append(f"Utilisateur\n{prompt}\nSources {', '.join(sources)}\nAIEOS\n{reply}")
         history = '\n\n'.join(filter(None, [memory, *lines]))
         if recent_only:
             limit = local.budget // 3
-            if context_cost(history) > limit:
-                # Preserve the latest user instruction and answer, even if older turns need trimming.
-                recent = lines[-1] if lines else history
-                if context_cost(recent) > limit and lines:
-                    user_text, _, answer = recent.rpartition('\nAIEOS\n')
-                    current = user_text.encode()[:limit // 2].decode(errors='ignore')
-                    outcome = answer.encode()[:limit // 2 - 9].decode(errors='ignore')
-                    return current + '\nAIEOS\n' + outcome
-                return history.encode()[-limit:].decode(errors='ignore')
-            return history
+            messages = []
+            for prompt, reply in reversed(dialogue):
+                size = context_cost(prompt) + context_cost(reply) + 32
+                if size > limit:
+                    if messages:
+                        break
+                    size = limit
+                    prompt, reply = (value.encode()[:max(0, limit // 2 - 16)].decode(errors='ignore')
+                                     for value in (prompt, reply))
+                messages[:0] = [{'role':'user','content':prompt}, {'role':'assistant','content':reply}]
+                limit -= size
+            if memory and limit > 64:
+                messages.insert(0, {'role':'assistant','content':
+                                    'Résumé antérieur : ' + memory.encode()[-(limit - 48):].decode(errors='ignore')})
+            return messages
         if prior and context_cost(history) > local.budget // 3:
             history = local.compact(history, 'Historique et décisions', preserve=True)
             if not turn['request'].get('history_before'):
@@ -1249,7 +1267,7 @@ class Orchestrator:
                 if context_cost(goal) > local.budget // 2:
                     goal = local.compact(goal, 'Demande longue, original conservé', preserve=True)
                 if general:
-                    answer = self.answer(goal, history, [], [], c, local, emit, system=GENERAL_SYSTEM)
+                    answer = local.call(goal, history=history, public=True, system=GENERAL_SYSTEM)
                     tasks = []
                 elif req.get('inferred_context') and 'architecture' in search_terms(goal) and sources and not images:
                     share = max(180, (local.budget - context_cost(goal) - context_cost(history) - 300) // len(sources))

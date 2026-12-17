@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -330,14 +331,49 @@ class Tests(unittest.TestCase):
             finally:server.shutdown();server.server_close();t.join()
 
 
+def doctor():
+    from aieos_codex_binary import resolve_codex
+    from langgraph.checkpoint.sqlite import SqliteSaver  # Verify the web runtime dependency.
+
+    databases = {}
+    for name in ('aieos_conversations.sqlite3', 'aieos_graph.sqlite3', 'aieos_feedback.sqlite3'):
+        path = ROOT / name
+        if not path.is_file():
+            databases[name] = 'absente'
+            continue
+        try:
+            db = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2)
+            try:
+                healthy = db.execute('PRAGMA quick_check').fetchall() == [('ok',)]
+                databases[name] = 'ok' if healthy else 'intégrité à vérifier'
+            finally:
+                db.close()
+        except sqlite3.Error:
+            databases[name] = 'lecture impossible'
+    catalog = models.discover(codex=False)
+    print(json.dumps({'python':sys.version.split()[0], 'langgraph_sqlite':bool(SqliteSaver),
+                      'codex_detecte':bool(resolve_codex()), 'ollama':catalog, 'bases':databases},
+                     ensure_ascii=True, indent=2))
+    return int(any(value not in ('ok', 'absente') for value in databases.values()))
+
+
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('command',nargs='?',default='serve',choices=['serve','self-test']);p.add_argument('--port',type=int,default=8765);p.add_argument('--no-browser',action='store_true')
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('command',nargs='?',default='serve',choices=['serve','self-test','doctor']);p.add_argument('--port',type=int,default=8765);p.add_argument('--no-browser',action='store_true')
     p.add_argument('--local-context', type=int, choices=(4096,8192,16384), help='Fenêtre fixe (par défaut, adaptative)')
     a=p.parse_args()
     if a.command=='self-test':return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful() else 1
-    server=Server(('127.0.0.1',a.port),Handler,local_context=a.local_context);url='http://'+server.host;print('AIEOS : '+url+' — Ctrl+C pour fermer (après la mission active).',flush=True)
-    if not a.no_browser:webbrowser.open(url)
-    try:server.serve_forever()
+    try:
+        if a.command == 'doctor':
+            return doctor()
+        server = Server(('127.0.0.1', a.port), Handler, local_context=a.local_context)
+    except (OSError, ValueError, sqlite3.Error, ImportError) as exc:
+        p.exit(1, f'AIEOS ne peut pas démarrer sur le port {a.port}. {exc}\n')
+    url = 'http://' + server.host
+    print('AIEOS : '+url+' — Ctrl+C pour fermer (après la mission active).',flush=True)
+    try:
+        if not a.no_browser:
+            webbrowser.open(url)
+        server.serve_forever()
     except KeyboardInterrupt:print('\nArrêt demandé. Une mission active doit se terminer avant la sortie.')
     finally:server.server_close()
     return 0

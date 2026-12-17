@@ -376,8 +376,9 @@ def aieos_trial(root, model, catalog, cases, context=None, thinking=None):
     conversation = None
     rows = []
     for case in cases:
-        item = catalog["local"][0]
-        if (case == "vision" and not item["vision"]) or (case == "outils" and not item["tools"]):
+        item = next((entry for entry in catalog["local"] if entry["model"] == model), None)
+        if ((case == "vision" and not any(entry["vision"] for entry in catalog["local"]))
+                or (case == "outils" and not item["tools"])):
             print(json.dumps({"case":case,"model":model,"status":"unsupported"}),flush=True)
             continue
         if case in CONTROL or case == "outils":
@@ -413,16 +414,18 @@ def aieos_trial(root, model, catalog, cases, context=None, thinking=None):
         with meter(processes=thinking is None) as resources:
             app.submit(conversation,body)
             app.run_next()
-        result = store.turn(turn)["result"]
+        recorded = store.turn(turn)
+        result = recorded["result"]
+        actual_model = result.get("model") or recorded["request"]["route"].get("model")
         stats = result["efficiency"]
         answer = result.get("answer") or ""
         expected = {"vision":"6", "analyse":"LISTE OUI"}
         passed = answer.strip() == expected[case] if case in expected else verify(case,answer)
         row = {"case":case,"ok":result["status"]=="completed" and passed,
-               "model":model, "context":context, "thinking":thinking, "engine":result["engine"],
+               "model":actual_model, "context":context, "thinking":thinking, "engine":result["engine"],
                "answer":result.get("answer"),"status":result["status"],"reason":result.get("reason"),
                "calls":stats["local_calls"],"usage":stats["observed_usage"],"cloud_turns":stats["cloud_turns"],
-               **resources, **observations(model)}
+               **resources, **(observations(actual_model) if actual_model else {})}
         if case == "analyse":
             row["ast_facts"] = result.get("quality",{}).get("ast_facts")
             if answer.strip() in ("LISTE OUI","LISTE NON","DICT OUI","DICT NON"):
@@ -462,14 +465,19 @@ def main():
     cli.add_argument("--matrix",action="store_true",help="Local reliability suite and paired context/thinking probes")
     args = cli.parse_args()
     catalog = discover(codex=False)
+    automatic = args.model == "auto"
     local = next((item for item in catalog["local"] if item["model"]==args.model),None)
-    if local is None or not local["completion"]:
+    if automatic and (args.engine != "aieos" or args.matrix or any(c in CONTROL or c == "outils" for c in args.case or [])):
+        cli.error("Auto requires AIEOS conversation cases without fixed-model probes")
+    if ((automatic and not any(item["completion"] for item in catalog["local"]))
+            or (not automatic and (local is None or not local["completion"]))):
         cli.error("Ollama local did not confirm the selected model")
     if args.matrix and (not {'off', 'on'} <= set(local['efforts']) or (local.get('context') or 0) < 8192):
         cli.error("The paired matrix needs 8192 context and on/off thinking. Use --case for individual tests.")
     if args.engine == "opencode" and (args.matrix or any(c not in CASES for c in args.case or [])):
         cli.error("Reliability cases require the AIEOS local engine")
-    catalog["local"] = [local]
+    if not automatic:
+        catalog["local"] = [local]
     scratch = ROOT / "coding_jobs"
     scratch.mkdir(exist_ok=True)
     cases = args.case or list(CASES)

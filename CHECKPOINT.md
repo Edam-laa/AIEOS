@@ -1,5 +1,36 @@
 # Checkpoint technique AIEOS
 
+## Mise en service supervisée — 17 décembre 2026
+
+Base publiée `b3437b9bf7a08af3d1c2488c2a09a8c7efa3e74e`. **GO pour le travail local supervisé et la revue manuelle des candidats. NO-GO pour déclarer le développement cloud MXC validé de bout en bout.** Les mesures de cette section proviennent de données fictives, sauf le diagnostic des bases et les métadonnées du compte.
+
+### Routage et continuité
+
+- Auto privilégie Nemotron 3 Nano 4B pour le texte et Qwen3.5 4B pour la vision et les corrections locales ciblées. Les capacités du catalogue conditionnent la sélection. Qwen3 reste disponible manuellement. Une correction complexe ne propose le développement Codex que si le catalogue confirme un modèle compatible. Les opérations déterministes et l’autorisation Codex existante sont conservées.
+- Un changement de sujet réel dans le navigateur a reproduit la réponse précédente. Renforcer la consigne système seule n’a pas suffi. AIEOS envoie maintenant les tours conversationnels récents comme messages utilisateur et assistant séparés. Sur Ollama, Nemotron a produit le code demandé, répondu ensuite sur la forêt puis retrouvé `VERVEINE-27`. Le rappel est revenu sous forme de bloc de code malgré la consigne de format. Le contrôle confirme le changement de sujet et la mémoire sur ce cas, avec une erreur de format résiduelle.
+
+### Mesures et décision sur le contexte
+
+Sur Ollama 0.40.22, le passage Auto a réussi **7 cas sur 7** selon leurs critères observables. La recherche Python a pris 0,349 s et aucun appel modèle. Les six autres cas ont fait un appel chacun. Le passage cumule 29,704 s et 1 123 tokens d’entrée pour 95 de sortie. Les relevés système ont culminé à 21 000 Mio de RAM et 3 955 Mio de VRAM. Ollama a indiqué un placement intégral des deux modèles sélectionnés sur le GPU. La conversation initiale a pris 10,377 s, le rappel avec le modèle déjà utilisé 0,987 s. Les prompts et les conditions de chargement différaient. L’écart ne mesure donc pas isolément un effet à froid. La capture d’écran a été lue correctement. La correction sur copie a produit un candidat avec tests indépendants réussis et originaux intacts.
+
+| Structure | Rappel à 3 actuel / graphe | Précision à 3 actuel / graphe | Octets de sources actuels / graphe |
+| --- | ---: | ---: | ---: |
+| Plate, six requêtes | 0,75 / 1,00 | 0,33 / 0,44 | 946 / 1 558 |
+| Paquet imbriqué, trois nouvelles requêtes | 0,72 / 0,72 | 0,44 / 0,44 | 309 / 719 |
+
+Temps de sélection du témoin après indexation de 1,7 à 2,4 ms, contre 237 à 270 ms par scan actuel. L’index coûte respectivement 294 et 327 ms. Les octets représentent les fichiers classés complets, avant génération. Le témoin ne résout pas correctement les imports relatifs et perd une dépendance du paquet. Avec le surcroît de volume et ce défaut, le graphe et la mise en cache de son index restent hors du parcours principal. Les exclusions Git ont été vérifiées sur les deux structures. Le corpus d’intentions établi donne 34/34 au routeur actuel.
+
+### Preuves d’exploitation
+
+- **Réel, navigateur intégré.** Collage de texte, copie de réponse et copie individuelle du bloc de code, collage, prévisualisation et retrait d’une image, bascule Auto → Ollama manuel, rechargement de l’historique et compteurs observés. Une génération longue a affiché du texte avant la fin. Le bouton Arrêter a produit un statut Annulée et le texte partiel est resté visible.
+- **Réel, Windows.** Détection du binaire Codex, Python 3.12.10, `pip check` OK, catalogue Ollama et contrôle SQLite des bases conversations et LangGraph OK. Sur une base fictive, une seconde instance a été refusée sur un autre port. Arrêt, copie à froid, réouverture et lecture de la conversation et de sa pièce jointe ont réussi.
+- **Réel, MXC sans inférence.** Lecture et écriture internes vérifiées, lecture et écriture hors copie refusées. Les deux tests ont échoué avec l’addition connue et réussi avec la multiplication de référence. Originaux intacts. Authentification ChatGPT confirmée. À 09:41 UTC, les fenêtres observées affichaient 94 % et 22 % restants. L’estimation manuelle de 1 % était admissible avec 10 % de réserve. Le quota doit être relu au moment d’une éventuelle exécution.
+- **Tests hors ligne.** 180 tests réussis en 60,032 s, dont les 178 existants. Les deux ajouts contrôlent la sélection des modèles et les rôles des messages après changement de sujet. Les parcours Codex simulés couvrent les autorisations et refus, le passage d’un plan de Python à Codex, l’absence de rejeu d’un tour cloud interrompu, la reprise et l’identifiant transmis au lien natif. L’ouverture d’une nouvelle session Codex réelle issue d’un candidat MXC et l’application d’un candidat dans les originaux restent à vérifier séparément. Le parcours validé permet de produire le diff et de le revoir manuellement.
+
+### Restant à autoriser
+
+Le manifeste final et les fixtures ont été générés et le comparateur a été vérifié sur des résultats simulés. Il couvre 13 cas par condition, sépare les passages à froid et à chaud et conserve les observations de quota par fenêtre. Le tour de développement MXC et les deux branches du benchmark cloud attendent leur autorisation respective. Aucun tour cloud exécuté pendant cette mission. Une fois autorisé, le tour MXC doit utiliser les deux fichiers synthétiques annoncés par le prévol et conserver reçu, diff, test indépendant et identifiant de session.
+
 ## Inférence locale adaptative et fiabilité V1 — 17 décembre 2026
 
 Base `54911c7089f9435a7e3059b87543c294439485a0` sur `review/conversational-mvp`. Windows, Ollama 0.40.22, RTX 3050 Laptop 6 144 Mio. La découverte locale a confirmé texte, outils et réglage du raisonnement sur les trois modèles. Seul `qwen3.5:4b` déclarait la vision. OpenCode reste expérimental. Les échecs d’outils et l’analyse erronée signalés par l’utilisateur pour Codex OSS + Nemotron 32K motivent son exclusion du parcours de production.
