@@ -55,9 +55,22 @@ Ouvrez **Mémoire du projet** dans la barre latérale. Ajoutez une note que vous
 - **Rechercher** interroge SQLite FTS5 sans modèle. Laissez la recherche vide pour consulter les notes actives et les versions remplacées.
 - **Remplacer** conserve la version précédente dans la liste et l’écarte de la recherche. **Supprimer** retire la version sélectionnée. Une suppression ne réactive pas une version antérieure.
 - **Synthétiser avec Ollama** envoie explicitement la question et jusqu’à quatre souvenirs actifs au modèle local. Vérifiez la synthèse et ses références. Cette action reste indépendante de la conversation et de l’historique transmis aux moteurs.
+- Les tours Ollama simples liés au projet et les questions sur les décisions précédentes peuvent aussi retrouver des notes automatiquement. Le journal indique les identifiants utilisés. Le volume injecté dépend de la place disponible après les sources et l’historique. Les réponses enrichies restent visibles dans l’historique, avec exclusion du contexte réutilisé automatiquement dans les autres tours.
 - Pour transmettre délibérément un souvenir à Codex, copiez-le puis collez-le dans la demande. Relisez le texte et la source dans l’écran d’autorisation Codex. Les notes ne sont jamais recherchées automatiquement pour un tour cloud.
 
 La mémoire est sauvegardée avec la base des conversations. FTS5 travaille sur les mots du texte. Les synonymes et traductions sans mot commun peuvent ne renvoyer aucun résultat. Le filtre refuse les secrets reconnaissables. Gardez les identifiants et autres informations confidentielles hors des notes. La suppression dans la base active ne retire pas les copies déjà sauvegardées.
+
+### Passerelle MCP expérimentale
+
+Le serveur stdio indépendant utilise le [SDK MCP Python](https://pypi.org/project/mcp/1.30.0/), épinglé dans `requirements-mcp.txt`. Installez-le dans une venv de test distincte si vous souhaitez expérimenter. Le parcours principal et le Coding Executor MXC conservent leurs paramètres actuels.
+
+```powershell
+.\.venv\Scripts\python.exe -m venv coding_jobs/aieos-mcp-sdk
+.\coding_jobs\aieos-mcp-sdk\Scripts\python.exe -m pip install -r requirements-mcp.txt
+.\coding_jobs\aieos-mcp-sdk\Scripts\python.exe -B benchmarks/mcp_gateway.py --codex
+```
+
+Le dernier test utilise deux projets et une base fictifs. Le client SDK appelle les outils et l’option `--codex` vérifie leur découverte par le binaire installé dans un profil temporaire, sans tour modèle. Pour un essai manuel séparé, pointez un client stdio isolé vers le Python de cette venv et `aieos_mcp.py --project NOM --root CHEMIN_CANONIQUE`. Le projet doit figurer dans le registre AIEOS. `search_code` ne renvoie que des extraits Git admissibles et bornés, accompagnés des lignes et de l’empreinte. Les souvenirs restent inaccessibles jusqu’à ce que l’opérateur ait relu les notes dans l’interface et autorisé leurs identifiants via `--allow-memory-id ID` au lancement. Le remplacement d’une note lui donne un nouvel identifiant à autoriser. Ces autorisations valent pour le client stdio qui démarre le processus. Le serveur n’expose que `search_code` et `recall`.
 
 ### Sauvegarde et restauration
 
@@ -68,7 +81,7 @@ La mémoire est sauvegardée avec la base des conversations. FTS5 travaille sur 
 ## Vérifier hors ligne
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_aieos test_v02 test_aieos_models test_aieos_receipts aieos_graph aieos_local_agent aieos_mission aieos_codex aieos_coding aieos_planner aieos_dashboard aieos_web test_aieos_conversations test_aieos_memory
+.\.venv\Scripts\python.exe -m unittest -v test_aieos test_v02 test_aieos_models test_aieos_receipts aieos_graph aieos_local_agent aieos_mission aieos_codex aieos_coding aieos_planner aieos_dashboard aieos_web test_aieos_conversations test_aieos_memory test_aieos_v12
 ```
 
 Les intégrations de test utilisent des fournisseurs simulés. Les outils CLI existants restent disponibles, dont `aieos.py doctor`, `aieos.py benchmark-warm` et `aieos.py quota`. La commande de quota seule interroge les métadonnées du compte Codex sans demander de tour de modèle.
@@ -80,11 +93,15 @@ Les intégrations de test utilisent des fournisseurs simulés. Les outils CLI ex
 .\.venv\Scripts\python.exe -B benchmarks/mxc_preflight.py --account
 .\.venv\Scripts\python.exe -B benchmarks/pair_score.py --final --fixtures coding_jobs/pair-fixtures
 .\.venv\Scripts\python.exe -B benchmarks/memory_score.py
+.\.venv\Scripts\python.exe -B benchmarks/routing_v12.py
+.\.venv\Scripts\python.exe -B benchmarks/compare_v12.py
 .\.venv\Scripts\python.exe -B benchmarks/pair_score.py --pilot
 ```
 
 Le prévol MXC teste les droits et les oracles de correction dans une copie temporaire. L’option `--account` lit seulement l’état d’authentification et les métadonnées de quota. Pour un futur tour Codex, reprendre ce prévol, vérifier les empreintes des deux fichiers de la fixture et soumettre le prompt annoncé après autorisation. Utiliser le Coding Executor en MXC strict avec `pricing.py` seul modifiable et `test_pricing.py` comme test indépendant. Laisser le repli de lecture élargie désactivé. Préserver reçu, diff, empreintes et identifiant de session. Examiner le candidat et ouvrir sa session native depuis l’identifiant observé.
 
 Le manifeste final couvre 13 cas et génère les fichiers synthétiques, capture PNG comprise. Le pilote sélectionne quatre cas de ce corpus et réutilise les mêmes fixtures. Après autorisation distincte, utiliser le même modèle et effort Codex sur des copies identiques et plafonner chaque épreuve à un tour cloud par bras. Remplir le modèle JSON, puis utiliser `benchmarks/pair_score.py --pilot --compare aieos.json codex.json`. Pour la série complète avec mesures à froid et à chaud, utiliser `--final --compare`. Les quotas et tokens absents restent inconnus.
+
+Les options `--bge-m3` des comparaisons mémoire et routage exigent la présence locale du modèle autorisé `bge-m3:latest`. Elles ne le téléchargent pas. `routing_v12.py --followups` mesure six relances fictives sur Nemotron local. `compare_v12.py --compare codex.json codex-mcp.json aieos.json` compare trois bras avec les mêmes tâches et oracles. Sa métrique principale inclut les tokens cloud observés des tentatives échouées au numérateur et les tâches validées au dénominateur. Les tokens en cache et les relevés de quota restent distincts.
 
 Le [checkpoint technique](CHECKPOINT.md) documente l’état du projet et les preuves à reprendre lors de la revue.
