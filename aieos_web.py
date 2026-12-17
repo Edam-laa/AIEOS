@@ -129,7 +129,8 @@ class Server(ThreadingHTTPServer):
         self.sessions = Conversations(db)
         self.memory = ProjectMemory(self.sessions)
         self.orchestrator = Orchestrator(self.sessions, root=work_root, catalog=self.models,
-                                         local_context=local_context, **(orchestrator_options or {}))
+                                         local_context=local_context, project_memory=self.memory,
+                                         **(orchestrator_options or {}))
         self.state = State(self.orchestrator.execution_lock)
         super().__init__(address,handler)
         self.token=secrets.token_hex(32)

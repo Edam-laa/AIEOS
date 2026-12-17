@@ -49,6 +49,22 @@ def observed(raw):
     return rows
 
 
+def test_diagnostics(output, limit=8):
+    """Preserve failure lines independently of the regular tail of test output."""
+    errors = re.compile(r'^(?:FAIL(?:ED)?\b|ERROR\b|Traceback\b)|'
+                        r'\b(?:AssertionError|ImportError|ModuleNotFoundError|PermissionError|'
+                        r'Access is denied|Permission denied|WinError\s+5)\b',re.I)
+    seen = set()
+    lines = []
+    for line in output.splitlines():
+        line = line.strip()
+        if errors.search(line) and line not in seen:
+            seen.add(line)
+            if len(lines)<limit:
+                lines.append(line[:320])
+    return {'lines':lines,'more':max(0,len(seen)-limit)}
+
+
 def timeline(d):
     if not isinstance(d, dict):
         return []
@@ -96,7 +112,14 @@ def timeline(d):
     for name in d.get('changed_files', []):
         add('Candidat modifié', name)
     if d.get('tests_after'):
-        add('Tests indépendants', 'réussis' if d['tests_after'].get('passed') else 'échec')
+        outcome = d['tests_after']
+        add('Tests indépendants', 'réussis' if outcome.get('passed') else 'échec')
+        if not outcome.get('passed'):
+            diagnostics = outcome.get('diagnostics') or {}
+            for line in diagnostics.get('lines',[]):
+                add('Erreur de test',line)
+            if diagnostics.get('more'):
+                add('Erreurs de test supplémentaires',diagnostics['more'])
     add('Erreur', d.get('error') or r.get('error'))
     add('Motif', d.get('reason') or r.get('reason'))
     add('Résultat', r.get('answer'))

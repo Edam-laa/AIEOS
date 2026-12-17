@@ -148,6 +148,7 @@ def workspace_write_preflight(exe, mode, stage, runner):
                        if ok else 'Le sandbox workspace-write n’a pas confirmé le périmètre des écritures.')}
 
 def test_run(exe, mode, stage, tests, runner, flags=None):
+    from aieos_timeline import test_diagnostics
     tests_cmd = [sys.executable,'-B','-m','unittest','-v']+[Path(t).stem for t in tests]
     args = ([exe,*flags,'sandbox','--permission-profile','aieos_mission','--include-managed-config','--',*tests_cmd]
             if flags else sandbox_args(exe, mode, tests_cmd))
@@ -160,7 +161,8 @@ def test_run(exe, mode, stage, tests, runner, flags=None):
                                  r'Access is denied|Access denied|Acc.s refus|WinError 5|'
                                  r'ModuleNotFoundError|ImportError', output, re.I))
     return {'passed':passed, 'test_count':count, 'returncode':p.returncode,
-            'infrastructure_error':infra_error,'output':output[-12000:]}
+            'infrastructure_error':infra_error,'output':output[-12000:],
+            'diagnostics':test_diagnostics(output)}
 
 def live_admit(estimate):
     from aieos_graph import admission

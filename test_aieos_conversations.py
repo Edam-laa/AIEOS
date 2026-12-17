@@ -84,6 +84,24 @@ class ProductionRoutingTests(unittest.TestCase):
 
 
 class ConversationsTest(unittest.TestCase):
+    def test_automatic_project_memory_stays_out_of_cloud_handoff(self):
+        with self.running():
+            conv = self.conversation()
+            number = self.server.memory.save('Démo',self.root,{
+                'topic':'rétention télémétrie','body':'Intervalle de rétention télémétrie = SARRASIN-17.',
+                'source':'note fictive approuvée','category':'semantic','evidence':'verified','confirmed':True})
+            self.turn(conv,'Quelle est notre décision de rétention télémétrie ?',files=['module.py'])
+            row=self.wait_for(conv,'completed')
+            self.assertEqual(row['result']['memory_context'],[number])
+            self.assertIn('SARRASIN-17',self.calls[-1]['content'])
+            self.assertFalse(row['result']['escalation_available'])
+            self.turn(conv,'Analyse l’architecture complexe de ce projet en reprenant le résultat précédent.',
+                      files=['module.py'],estimate=5)
+            cloud=self.wait_for(conv,'approval_required')
+            self.assertNotIn('SARRASIN-17',cloud['request']['prompt'])
+            self.assertNotIn('Résultat précédent à vérifier',cloud['request']['prompt'])
+            self.assertEqual(self.cloud_calls,[])
+
     def test_conversation_preserves_roles_when_topic_changes(self):
         observed = []
         base_chat = FakeProvider.chat
@@ -531,7 +549,7 @@ class ConversationsTest(unittest.TestCase):
                 if messages[0]['content'].startswith('Classify the message.'):
                     called.append(kwargs['predict'])
                     self_outer.assertNotIn('answer = 42', messages[-1]['content'])
-                    return {'done':True,'done_reason':'stop','eval_count':1,'message':{'content':'PROJECT'}}
+                    return {'done':True,'done_reason':'stop','eval_count':1,'message':{'content':'{"intent":"project"}'}}
                 return super().chat(messages, tools, **kwargs)
         self_outer = self
         with self.running():
@@ -539,9 +557,10 @@ class ConversationsTest(unittest.TestCase):
             conv = self.conversation()
             self.turn(conv,'Explique module.py.')
             self.wait_for(conv,'completed')
-            self.turn(conv,'Et le point d’entrée ?')
+            self.turn(conv,'Et le point d’entrée ?',estimate=5)
             row = self.wait_for(conv,'completed')
             self.assertEqual(row['request']['intent'],'project')
+            self.assertEqual(row['request']['route']['engine'],'local')
             self.assertEqual(row['request']['files'],['module.py'])
             self.assertEqual(called,[32])
             self.assertEqual(row['result']['efficiency']['local_calls'],2)
