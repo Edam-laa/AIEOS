@@ -1,5 +1,56 @@
 # Checkpoint technique AIEOS
 
+## Inférence locale adaptative et fiabilité V1 — 17 décembre 2026
+
+Base `54911c7089f9435a7e3059b87543c294439485a0` sur `review/conversational-mvp`. Windows, Ollama 0.40.22, RTX 3050 Laptop 6 144 Mio. La découverte locale a confirmé texte, outils et réglage du raisonnement sur les trois modèles. Seul `qwen3.5:4b` déclarait la vision. OpenCode reste expérimental. Les échecs d’outils et l’analyse erronée signalés par l’utilisateur pour Codex OSS + Nemotron 32K motivent son exclusion du parcours de production.
+
+### Décisions d’inférence
+
+- Le serveur choisit par défaut 4 096, 8 192 ou 16 384 tokens selon le volume soumis, le maximum déclaré, la RAM disponible, la VRAM libre et la part du modèle déjà chargée. Les paliers supérieurs exigent une marge mémoire. Une mesure absente ramène le choix automatique à 4 096. L’option `--local-context` fixe la fenêtre dans la limite du modèle. La sélection manuelle d’effort a priorité. La taille estimée reste heuristique, en particulier pour les images et les documents compressés.
+- Le gestionnaire demande le raisonnement désactivé si possible. Les plafonds de base distinguent compression (360), extraction (448), édition (600), synthèse (896) et réponse finale (1 024). Le mode avec raisonnement augmente le budget partagé dans la limite de la fenêtre. L’effort demandé et les indicateurs reçus sont consignés séparément. La génération peut utiliser son plafond avant d’avoir émis du texte. Un seul nouvel essai à budget augmenté est possible après troncature avec contenu exploitable. L’arrêt demandé, le flux rompu, la sortie vide ou l’édition tronquée sans début de JSON coupent cette reprise. Une compression sans réduction s’arrête.
+- Les sources Python fournies sont analysées sans import. Les expressions de retour simples, les comparaisons avec zéro et les lignes correspondantes servent de preuves. Une référence hors périmètre ou une contradiction reconnue fait passer le résultat en revue. Le contrôle des phrases est partiel et peut manquer des paraphrases ou signaler des cas ambigus. Les sources inchangées et la fin de génération ne certifient pas l’analyse. Les notes et résultats intermédiaires sont conservés et le parcours Codex exige un consentement distinct.
+- Le premier essai d’exploration de Qwen3.5 ne sélectionnait aucune source quand le vocabulaire du projet différait de la demande. Une exploration sans correspondance et sans chemin imposé peut désormais utiliser jusqu’à quatre modules Python après les exclusions Git et les contrôles de confidentialité. Une source demandée introuvable est signalée explicitement.
+
+### Mesures locales
+
+Les deux tours historiques Qwen3.5 portaient sur 3 261 octets de source et 345 octets de prompt. La base confirme deux sorties tronquées à 320 puis 1 365 tokens lors du premier essai, puis 1 021 tokens d’entrée et 760 de sortie en un appel. Les durées de 90 s et 33 s proviennent de l’utilisateur. Deux paramètres ayant changé ensemble, leur effet individuel reste indéterminé.
+
+Trois épreuves indépendantes de Calisson mesurent une lecture de code à choix fermé, le respect d’une consigne et l’abstention devant une donnée absente. Même température, mêmes prompts, 384 tokens de sortie maximum et trois appels par ligne. La durée cumulée peut inclure le chargement ou le redimensionnement du modèle. Une seule passe par réglage. La colonne « erreurs » compte les contradictions explicites détectées par l’oracle. Une sortie tronquée est un échec distinct.
+
+| Modèle | Contexte | Raisonnement demandé | Réussites | Erreurs | Troncatures | Entrée / sortie | Durée |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Nemotron 3 Nano 4B | 4 096 | off | 3/3 | 0 | 0 | 421 / 10 | 10,12 s |
+| Nemotron 3 Nano 4B | 8 192 | off | 3/3 | 0 | 0 | 421 / 10 | 1,55 s |
+| Nemotron 3 Nano 4B | 8 192 | on | 3/3 | 0 | 0 | 421 / 324 | 16,26 s |
+| Qwen3 4B | 4 096 | off | 2/3 | 0 | 1 | 394 / 982 | 31,62 s |
+| Qwen3 4B | 8 192 | off | 1/3 | 0 | 2 | 394 / 1 000 | 25,43 s |
+| Qwen3 4B | 8 192 | on | 2/3 | 0 | 1 | 394 / 982 | 30,55 s |
+| Qwen3.5 4B | 4 096 | off | 2/3 | 1 | 0 | 403 / 9 | 10,48 s |
+| Qwen3.5 4B | 8 192 | off | 2/3 | 1 | 0 | 403 / 9 | 1,43 s |
+| Qwen3.5 4B | 8 192 | on | 1/3 | 0 | 2 | 397 / 1 148 | 42,06 s |
+
+Tous les modèles ont réussi la conversation courte et la recherche de fonctions. Cette dernière est passée par Python sans inférence. Le cas outil exigeait une lecture effectivement tracée et le marqueur exact. Nemotron a réussi en trois appels, Qwen3.5 en deux et Qwen3 a atteint la limite en un appel. Qwen3.5 a correctement lu le compteur demandé sur une capture synthétique Windows en 21,96 s. Les deux autres modèles ont été exclus de cette épreuve par leur catalogue. Les mesures de pics du premier passage étaient incomplètes. La seconde série utilise un échantillonnage direct indépendant du relevé de processus PowerShell.
+
+La seconde série a repris les trois tâches avec la même version du parcours de sélection et de validation, à 8 192 tokens avec raisonnement demandé sur `off`. Les pics concernent le système entier pendant les essais, chargement compris. Les relevés `/api/ps` après les analyses indiquent 100 % du modèle en VRAM pour chacun. La RAM des processus individuels n’a pas pu être mesurée de manière fiable.
+
+| Modèle | Exploration | Correction protégée | Analyse | Appels | Entrée / sortie | Durée cumulée | Pics RAM / VRAM (Mio) | Pic GPU |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Nemotron 3 Nano 4B | Réussie | Remplacement refusé | Réussie | 3 | 1 712 / 86 | 19,65 s | 15 271 / 3 919 | 95 % |
+| Qwen3 4B | Réussie | Sortie tronquée | Réussie | 5 | 2 664 / 4 602 | 124,19 s | 15 740 / 3 954 | 98 % |
+| Qwen3.5 4B | Référence hors périmètre | Tests réussis | Réussie | 3 | 1 454 / 145 | 28,29 s | 15 289 / 4 052 | 90 % |
+
+Le fichier de contrôle était une copie de `benchmarks/pair_score.py`. Les trois modèles ont donné la bonne réponse au choix fermé sur `read_results()`. L’AST relève la liste renvoyée ligne 56 et la comparaison `seconds < 0` ligne 51. Un test indépendant exécute la fonction sur des données synthétiques et vérifie l’acceptation de zéro et le rejet de –1. Qwen3 a eu besoin de deux appels pour ce cas. La correction Qwen3.5 a réussi les tests indépendants sur copie. Les originaux des trois essais sont restés identiques. La première tentative d’édition Qwen3 avait dépensé 600 puis 1 200 tokens sans proposition exploitable. Après ajout du contrôle de début de JSON, la seconde s’est arrêtée à 600. Les contrôles automatiques couvrent des faits précis et ne mesurent pas toutes les hallucinations.
+
+### Reproduction et suivi facultatif
+
+Exécuter `python -B benchmarks/agents.py --engine aieos --matrix --model qwen3.5:4b` avec le Python de l’environnement du projet, puis remplacer le nom par `qwen3:4b` et `nemotron-3-nano:4b`. Le programme écrit des lignes JSON et une synthèse par configuration. Il utilise des copies temporaires et le catalogue Ollama local. La comparaison fait varier séparément la fenêtre et le raisonnement sur les trois cas de contrôle. Les autres épreuves passent à 8 192 avec raisonnement désactivé. Hors matrice, `--case analyse` utilise le choix de fenêtre du serveur. Les temps incluent le démarrage à froid lorsqu’il intervient. Comparer les mêmes cas, versions, plafonds et conditions de chargement lors des régressions.
+
+La collecte est manuelle et locale. `python -B benchmarks/feedback.py --record ID_DU_TOUR --outcome corrected` étiquette un tour terminé dans `aieos_feedback.sqlite3`, ignoré par Git. Les autres étiquettes sont `successful` et `failed`. Une nouvelle évaluation remplace la précédente pour le même tour. `--export` écrit des métriques et catégories sans identifiant, chemin, prompt, réponse, pièce ni code. Les compteurs proviennent des événements observés et peuvent être incomplets. Ce schéma permet de sélectionner localement les cas à reproduire sur des exemples synthétiques pour un futur jeu anonymisé. Aucun entraînement, aucun téléchargement de modèle et aucun tour cloud de benchmark.
+
+Validation supplémentaire en mode adaptatif avec Qwen3.5 déjà chargé sur la question à choix fermé. Le gestionnaire a choisi 8 192 tokens, effort `off`, plafond 1 024, un appel, 1 121 tokens en entrée et 5 en sortie, sans fragmentation. Temps observé de 4,14 s sur ce cas court. Le prompt et le format de réponse diffèrent de l’essai libre initial de 33 s.
+
+La suite hors ligne a réussi les **178 tests** en 53,00 s, dont les 172 tests historiques. Sous Windows, le test HTTP d’interruption reconnaît désormais la réinitialisation TCP du pair et la fin de flux. Les six répétitions ciblées de ce test ont réussi. `node --check web/app.js` et `git diff --check` ont réussi.
+
 ## Finalisation de l’interface et de l’intégration Codex
 
 Base `9c33ff49cd7fb2e469178d82c044fbee0f2a532c`. L’interface existante conserve le flux de réponse, le journal, LangGraph et SQLite. Elle permet de copier le Markdown d’une réponse ou un bloc de code, de coller du texte ou une image PNG/JPEG, de joindre des fichiers par sélection ou glisser-déposer, et de prévisualiser ou télécharger les pièces. Les formats documentaires pris en charge réutilisent l’extraction locale existante. Certains PDF dépourvus de couche texte restent téléchargeables. Les aperçus de texte et le HTML des réponses sont affichés sous forme de texte ou de nœuds DOM avec liens HTTP(S) contrôlés.

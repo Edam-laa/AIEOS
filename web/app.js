@@ -709,6 +709,19 @@ function eventNode(event) {
   const tokens = [["input_tokens", "entrée"], ["output_tokens", "sortie"], ["cached_input_tokens", "cache"]]
     .filter(([name]) => data[name] != null).map(([name, label]) => data[name] + " " + label);
   if (tokens.length) row.append(el("p", tokens.join(" · ")));
+  if (event.kind === "Appel local" && data.num_ctx) {
+    const phases = {extraction: "Extraction", compression: "Compression", synthesis: "Synthèse",
+                    final: "Réponse finale", edit: "Correction"};
+    row.append(el("p", pairs([phases[data.phase], "Contexte " + data.num_ctx,
+      "Plafond " + data.num_predict, data.effort && "Raisonnement " + data.effort])));
+  }
+  if (data.seconds != null && data.phase) row.append(el("p", data.seconds + " s"));
+  if (event.kind === "Ressources locales") {
+    const values = [data.ram_available_mib != null && "RAM libre " + data.ram_available_mib + " Mio",
+                    data.vram_free_mib != null && "VRAM libre " + data.vram_free_mib + " Mio",
+                    data.offload_percent != null && "Modèle en VRAM " + data.offload_percent + " %"];
+    if (values.some(Boolean)) row.append(el("p", pairs(values)));
+  }
   if (event.kind === "Contexte préparé") {
     row.append(el("p", pairs([data.prompt_estimated_tokens + " estimés dans la demande",
       data.prepared_estimated_tokens + " dans le message préparé", data.sources_estimated_tokens + " dans les sources",

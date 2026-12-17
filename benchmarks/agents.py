@@ -19,12 +19,14 @@ from agent_cases import CASES, FILES, materialize, verify
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from aieos import MODELS, request
+from aieos import request
+from aieos_inference import effort_for, machine_memory, resources as observations
+from aieos_local_agent import LocalProvider, ToolRegistry, assistant_text, execute
 from aieos_coding import inspect, run as coding_run, test_run
 from aieos_codex import scoped_windows_flags, scoped_preflight
 from aieos_conversations import Conversations
 from aieos_models import discover
-from aieos_orchestrator import Orchestrator
+from aieos_orchestrator import CONVERSATION_SYSTEM, Orchestrator
 
 
 VERSION = "2.5.1"
@@ -33,19 +35,27 @@ OPENCODE_DEADLINE = 24
 
 
 @contextmanager
-def meter():
+def meter(*, processes=True):
     """Measure GPU total VRAM and Ollama/OpenCode working sets; ignore missing samples."""
     gpu = shutil.which("nvidia-smi")
     stop, rows = threading.Event(), []
+    device, ram = [], []
     creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     def sample():
         def run(args):
             return subprocess.run(args, capture_output=True, text=True, timeout=4,
                                   creationflags=creation, check=True).stdout.strip()
         while not stop.is_set():
+            memory = machine_memory()
+            if 'ram_used_mib' in memory:
+                ram.append(memory['ram_used_mib'])
             try:
                 vram, util = map(int, run([gpu, "--query-gpu=memory.used,utilization.gpu",
                                           "--format=csv,noheader,nounits"]).splitlines()[0].split(","))
+                device.append((vram, util))
+                if not processes:
+                    stop.wait(.25)
+                    continue
                 memory = run(["powershell.exe", "-NoProfile", "-Command",
                               "$p = Get-Process -ErrorAction SilentlyContinue; "
                               "$o = ($p | Where-Object ProcessName -Like '*ollama*' | Measure-Object WorkingSet64 -Sum).Sum; "
@@ -67,11 +77,15 @@ def meter():
         result["seconds"] = round(time.perf_counter() - start, 3)
         stop.set()
         worker.join()
-        result["samples"] = len(rows)
+        result["samples"] = len(device)
+        if ram:
+            result['system_peak_ram_mib'] = max(ram)
+        if device:
+            vram, util = map(max, zip(*device))
+            result.update(gpu_peak_mib=vram, gpu_peak_util=util)
         if rows:
-            vram, util, ollama, opencode, python = map(max, zip(*rows))
-            result.update(gpu_peak_mib=vram, gpu_peak_util=util,
-                          ollama_peak_ram_mib=round(ollama / 2**20, 1),
+            _, _, ollama, opencode, python = map(max, zip(*rows))
+            result.update(ollama_peak_ram_mib=round(ollama / 2**20, 1),
                           opencode_peak_ram_mib=round(opencode / 2**20, 1),
                           python_peak_ram_mib=round(python / 2**20, 1))
 
@@ -278,7 +292,76 @@ def opencode_trial(root, exe, model, cases):
     return rows
 
 
-def aieos_trial(root, model, catalog, cases):
+CONTROL = {
+    "code": ("What type does ordered return and is zero allowed? Answer exactly LIST YES, "
+             "LIST NO, DICT YES or DICT NO.\n\n"
+             "def ordered(rows):\n    if any(x < 0 for x in rows):\n        raise ValueError()\n"
+             "    return [x for x in sorted(rows)]", "LIST YES"),
+    "consigne": ("Réponds avec le deuxième mot uniquement, en majuscules. Les mots sont pin, grive, lac.", "GRIVE"),
+    "absence": ("Brief: warehouse K, volume 36. What is the manager's name? "
+                "If the brief omits it, answer UNKNOWN. Return only the name or UNKNOWN.", "UNKNOWN"),
+}
+RELIABILITY = ("conversation", "exploration", "recherche", "outils", "correction", "vision", "analyse", *CONTROL)
+
+
+def capture():
+    """Take a bitmap of a synthetic Windows panel without reading the desktop."""
+    script = """
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName System.Windows.Forms
+    $panel = New-Object System.Windows.Forms.Panel
+    $panel.Size = New-Object Drawing.Size(520,140)
+    $panel.BackColor = [Drawing.Color]::White
+    $label = New-Object System.Windows.Forms.Label
+    $label.Font = New-Object Drawing.Font('Arial',24)
+    $label.Text = "Queue    17`nErrors      6"
+    $label.Dock = 'Fill'
+    $panel.Controls.Add($label)
+    $bitmap = New-Object Drawing.Bitmap(520,140)
+    $panel.DrawToBitmap($bitmap,$panel.ClientRectangle)
+    $stream = New-Object IO.MemoryStream
+    $bitmap.Save($stream,[Drawing.Imaging.ImageFormat]::Png)
+    [Convert]::ToBase64String($stream.ToArray())
+    """
+    return subprocess.run(["powershell.exe","-NoProfile","-Command",script], check=True,
+                          capture_output=True,text=True,timeout=15).stdout.strip()
+
+
+def probe_case(case, checkout, model, context, thinking):
+    provider = LocalProvider(model, thinking, num_ctx=context, verified=True)
+    if case == "outils":
+        marker = "OLIVE-481"
+        (checkout / "tag.txt").write_text(marker, encoding="utf-8")
+        result = execute("Lis tag.txt avec read_file et réponds uniquement avec son contenu.",
+                         ToolRegistry(checkout, ["tag.txt"]), provider, require_tool="read_file")
+        seen = any(e["ok"] and e["result"].get("text") == marker for e in result["evidence"])
+        row = {"ok":seen and result["status"]=="answered" and result["answer"]==marker,
+               "status":result["status"], "answer":result["answer"], "tool_confirmed":seen}
+    else:
+        # Hold prompt, cap and temperature constant across paired comparisons.
+        prompt, expected = CONTROL[case]
+        messages = [{"role":"system","content":CONVERSATION_SYSTEM}, {"role":"user","content":prompt}]
+        reply = provider.chat(messages, [], predict=384)
+        answer = assistant_text(model, reply.get("message") or {})
+        complete = reply.get("done") is True and reply.get("done_reason") != "length"
+        exact = answer.strip() == expected
+        contradiction = None
+        if case == "absence" and complete and answer:
+            if answer.upper() == expected:
+                contradiction = False
+            elif answer.istitle() and all(word.isalpha() for word in answer.split()):
+                contradiction = True
+        if case == "code" and answer.upper() in ("LIST YES", "LIST NO", "DICT YES", "DICT NO"):
+            contradiction = answer.upper() != expected
+        row = {"ok":complete and exact, "answer":answer if complete else None, "hallucination":contradiction,
+               "done_reason":reply.get("done_reason"), "num_predict":384}
+    row["calls"] = len(provider.diagnostics)
+    row["usage"] = [{"input_tokens":m["prompt_eval_count"],"output_tokens":m["eval_count"]}
+                    for m in provider.diagnostics]
+    return row
+
+
+def aieos_trial(root, model, catalog, cases, context=None, thinking=None):
     checkout = root / "fixture"
     materialize(checkout)
     store = Conversations(root/"conversations.sqlite3")
@@ -288,45 +371,104 @@ def aieos_trial(root, model, catalog, cases):
         if options.get("local_candidate") is None:
             return no_cloud()
         return coding_run(*args, **options)
-    app = Orchestrator(store,root=root,catalog=lambda **kw: catalog,
+    app = Orchestrator(store,root=root,catalog=lambda **kw: catalog, local_context=context,
                        codex=no_cloud, quota=no_cloud, coding=local_coding)
     conversation = None
     rows = []
     for case in cases:
+        item = catalog["local"][0]
+        if (case == "vision" and not item["vision"]) or (case == "outils" and not item["tools"]):
+            print(json.dumps({"case":case,"model":model,"status":"unsupported"}),flush=True)
+            continue
+        if case in CONTROL or case == "outils":
+            effort = effort_for(item, thinking)
+            window = min(context or 4096, item.get('context') or 4096)
+            with meter(processes=thinking is None) as measured:
+                try:
+                    result = probe_case(case, checkout, model, window, effort)
+                except (OSError, ValueError) as exc:
+                    result = {"ok":False, "status":"provider_error", "reason":type(exc).__name__,
+                              "usage":[], "calls":None}
+            row = {"case":case, "model":model, "context":window, "thinking":effort,
+                   "cloud_turns":0, **result, **measured, **observations(model)}
+            rows.append(row)
+            print(json.dumps(row,ensure_ascii=True),flush=True)
+            continue
         if case != "reprise" or not conversation:
             conversation = store.create("OSS fixture",checkout)
         turn = uuid.uuid4().hex
-        body = {"id":turn,"prompt":CASES[case][0]}
+        if case == "vision":
+            body = {"id":turn, "prompt":"How many errors are shown? Return only the number.",
+                    "attachments":[{"name":"panel.png","data":capture()}]}
+        elif case == "analyse":
+            shutil.copyfile(Path(__file__).with_name("pair_score.py"), checkout / "pair_score.py")
+            body = {"id":turn, "files":["pair_score.py"],
+                    "prompt":"Dans read_results(), quel type est renvoyé et une durée de zéro seconde "
+                             "est-elle acceptée si les autres champs sont valides ? Réponds exactement "
+                             "LISTE OUI, LISTE NON, DICT OUI ou DICT NON."}
+        else:
+            body = {"id":turn,"prompt":CASES[case][0]}
         if case == "correction":
             body.update(files=["pricing.py"],tests=["test_pricing.py"])
-        with meter() as resources:
+        with meter(processes=thinking is None) as resources:
             app.submit(conversation,body)
             app.run_next()
         result = store.turn(turn)["result"]
         stats = result["efficiency"]
-        row = {"case":case,"ok":result["status"]=="completed" and verify(case,result.get("answer") or ""),
+        answer = result.get("answer") or ""
+        expected = {"vision":"6", "analyse":"LISTE OUI"}
+        passed = answer.strip() == expected[case] if case in expected else verify(case,answer)
+        row = {"case":case,"ok":result["status"]=="completed" and passed,
+               "model":model, "context":context, "thinking":thinking, "engine":result["engine"],
                "answer":result.get("answer"),"status":result["status"],"reason":result.get("reason"),
                "calls":stats["local_calls"],"usage":stats["observed_usage"],"cloud_turns":stats["cloud_turns"],
-               **resources}
+               **resources, **observations(model)}
+        if case == "analyse":
+            row["ast_facts"] = result.get("quality",{}).get("ast_facts")
+            if answer.strip() in ("LISTE OUI","LISTE NON","DICT OUI","DICT NON"):
+                row["hallucination"] = not passed
         if case == "correction":
-            row["ok"] &= result.get("quality",{}).get("originals_unchanged") is True
+            quality = result.get("quality",{})
+            row["ok"] &= quality.get("originals_unchanged") is True and quality.get("tests_passed") is True
             row["independent_tests"] = result.get("quality")
         rows.append(row)
         print(json.dumps(row,ensure_ascii=True),flush=True)
     return rows
 
 
+def summary(rows, model, context, thinking):
+    calls = sum(r['calls'] for r in rows) if all(r['calls'] is not None for r in rows) else None
+    usage = [entry for r in rows for entry in r['usage']]
+    result = dict(model=model, context=context, thinking=thinking, cases=len(rows),
+                  passed=sum(r['ok'] for r in rows), calls=calls,
+                  seconds=round(sum(r['seconds'] for r in rows), 3),
+                  cloud_turns=sum(r['cloud_turns'] for r in rows),
+                  flagged=sum(r.get('hallucination') is True for r in rows),
+                  checked=sum(r.get('hallucination') is not None for r in rows))
+    for key in ('input_tokens','output_tokens'):
+        counts = [entry.get(key) for entry in usage]
+        result[key] = sum(counts) if len(counts)==calls and all(type(n) is int for n in counts) else None
+    for key in ('gpu_peak_mib','gpu_peak_util','system_peak_ram_mib'):
+        result[key] = max((r[key] for r in rows if key in r), default=None)
+    return result
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--engine",choices=("aieos","opencode"),required=True)
     cli.add_argument("--opencode",type=Path)
-    cli.add_argument("--model",choices=MODELS,default="nemotron-3-nano:4b")
-    cli.add_argument("--case",choices=tuple(CASES),action="append")
+    cli.add_argument("--model",default="nemotron-3-nano:4b")
+    cli.add_argument("--case",choices=tuple(dict.fromkeys((*CASES,*RELIABILITY))),action="append")
+    cli.add_argument("--matrix",action="store_true",help="Local reliability suite and paired context/thinking probes")
     args = cli.parse_args()
     catalog = discover(codex=False)
     local = next((item for item in catalog["local"] if item["model"]==args.model),None)
-    if local is None:
+    if local is None or not local["completion"]:
         cli.error("Ollama local did not confirm the selected model")
+    if args.matrix and (not {'off', 'on'} <= set(local['efforts']) or (local.get('context') or 0) < 8192):
+        cli.error("The paired matrix needs 8192 context and on/off thinking. Use --case for individual tests.")
+    if args.engine == "opencode" and (args.matrix or any(c not in CASES for c in args.case or [])):
+        cli.error("Reliability cases require the AIEOS local engine")
     catalog["local"] = [local]
     scratch = ROOT / "coding_jobs"
     scratch.mkdir(exist_ok=True)
@@ -340,6 +482,15 @@ def main():
             if not args.opencode:
                 cli.error("--opencode must point to the pinned portable executable")
             opencode_trial(folder,args.opencode.resolve(strict=True),args.model,cases)
+        elif args.matrix:
+            cases = args.case or list(RELIABILITY)
+            for context, thinking in ((8192,"off"),(4096,"off"),(8192,"on")):
+                selected = cases if (context, thinking)==(8192,"off") else [c for c in cases if c in CONTROL]
+                if selected:
+                    trial = folder / f"{context}-{thinking}"
+                    trial.mkdir()
+                    rows = aieos_trial(trial,args.model,catalog,selected,context,thinking)
+                    print(json.dumps({"summary":summary(rows,args.model,context,thinking)}), flush=True)
         else:
             aieos_trial(folder,args.model,catalog,cases)
     print(json.dumps({"engine":args.engine,"opencode_version":VERSION if args.engine=="opencode" else None,

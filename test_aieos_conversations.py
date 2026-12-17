@@ -233,7 +233,12 @@ class ConversationsTest(unittest.TestCase):
                 self.wfile.flush()
                 first_chunk.set()
                 self.connection.settimeout(4)
-                if self.connection.recv(1) == b'':
+                try:
+                    eof = self.connection.recv(1) == b''
+                except ConnectionResetError:
+                    # Windows can signal a peer reset when a streamed response is still in flight.
+                    eof = True
+                if eof:
                     disconnected.set()
 
         def register(callback):
@@ -558,6 +563,99 @@ class ConversationsTest(unittest.TestCase):
         self.assertGreater(budgets[1], budgets[0])
         self.assertNotIn('privé', str(events))
         self.assertEqual([e[0] for e in events].count('Reprise locale'), 1)
+
+    def test_adaptive_window_and_explicit_effort(self):
+        from aieos_inference import window
+        from aieos_orchestrator import LocalContext
+        model = dict(self.discovery()['local'][0], size=3200 << 20, context=32768)
+        available = dict(ram_available_mib=6000, vram_free_mib=1900, model_vram_mib=3200)
+        self.assertEqual(window(model, None, 3606, available), 8192)
+        self.assertEqual(window(model, None, 9000, available), 16384)
+        self.assertEqual(window(model, None, 3606, {}), 4096)
+        self.assertEqual(window(model, 4096, 3606, available), 4096)
+        self.assertEqual(window(dict(model, context=4096), 8192, 1000, available), 4096)
+        factory = lambda *args, **kw: FakeProvider(self.calls, self.gate, *args, **kw)
+        local = LocalContext(model, None, factory, lambda *_:None, 8192)
+        self.assertEqual(local.provider.effort, 'off')
+        manual = LocalContext(model, 'on', factory, lambda *_:None, 8192)
+        self.assertEqual(manual.provider.effort, 'on')
+        self.assertGreater(manual.predict, local.predict)
+        for phase in ('extraction', 'synthesis', 'final'):
+            local.call('Analyse', phase=phase)
+        caps = [m['num_predict'] for m in local.metrics]
+        self.assertLess(caps[0], caps[1])
+        self.assertLess(caps[1], caps[2])
+
+    def test_real_read_results_facts_and_zero_duration(self):
+        from aieos_evidence import inspect_sources, contradictions
+        with patch.object(sys, 'path', [str(Path(__file__).parent / 'benchmarks'), *sys.path]):
+            import pair_score
+        path = Path(pair_score.__file__)
+        sources = [(path.name, path.read_text(encoding='utf-8'), '')]
+        facts = [f for f in inspect_sources(sources) if f['function'] == 'read_results']
+        self.assertTrue(any(f.get('returns') == 'list' for f in facts))
+        self.assertTrue(any(f.get('negative_guard') == 'seconds' for f in facts))
+        self.assertEqual(contradictions('read_results() retourne une liste. La durée peut être zéro.', sources, facts), [])
+        data = pair_score.manifest()['result_template']
+        for row in data['rows'].values():
+            row.update(seconds=0, passed=True)
+        fixture = self.root / 'sample.json'
+        fixture.write_text(json.dumps(data))
+        self.assertIsInstance(pair_score.read_results(fixture), list)
+        next(iter(data['rows'].values()))['seconds'] = -1
+        fixture.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            pair_score.read_results(fixture)
+
+    def test_reasoning_without_visible_progress_does_not_repeat(self):
+        from aieos_orchestrator import IncompleteLocal, LocalContext
+        class Empty:
+            def chat(self, *args, **options):
+                return {'done':True,'done_reason':'length','message':{'thinking':'hidden','content':''}}
+        context = LocalContext(self.discovery()['local'][0], 'on', lambda *a, **k:Empty(), lambda *_:None, 8192)
+        with self.assertRaises(IncompleteLocal):
+            context.call('Analyse')
+        self.assertEqual(len(context.metrics), 1)
+        self.assertTrue(context.metrics[0]['reasoning_observed'])
+        self.assertNotIn('hidden', str(context.metrics))
+
+    def test_missing_source_and_contradictions_are_not_successes(self):
+        with self.running():
+            conv = self.conversation()
+            self.turn(conv, 'Explique le rôle de unavailable.py.')
+            self.assertIn('source accessible', self.wait_for(conv, 'needs_review')['result']['reason'])
+            self.assertEqual(self.calls, [])
+            class Wrong:
+                def chat(self, *args, **options):
+                    return {'done':True,'done_reason':'stop','message':{'content':
+                            'group_items() retourne un dictionnaire. La durée doit être strictement positive.'}}
+            self.server.orchestrator.provider = lambda *a, **k: Wrong()
+            (self.root/'module.py').write_text(
+                'def group_items(seconds):\n    if seconds < 0:\n        raise ValueError()\n    return [seconds]\n')
+            self.turn(conv, 'Analyse ce fichier sans appel cloud.', files=['module.py'])
+            result = self.wait_for(conv, 'needs_review')['result']
+            self.assertEqual(len(result['quality']['conflicts']), 2)
+            self.assertIn('type list', result['answer'])
+            self.assertIn('seconds < 0', result['answer'])
+            self.assertFalse(result['escalation_available'])
+            self.assertEqual(self.cloud_calls, [])
+
+    def test_feedback_is_explicit_and_relabels_without_exporting_data(self):
+        from benchmarks.feedback import collect, export
+        destination = self.root / 'feedback.sqlite3'
+        with self.running():
+            ident = self.turn(self.conversation(), 'Explique le projet Tilleul.', mode='local',
+                              files=['module.py'])
+            self.wait_for(self.server.sessions.turn(ident)['conversation'], 'completed')
+            self.assertFalse(destination.exists())
+            collect(self.db, destination, ident, 'failed')
+            collect(self.db, destination, ident, 'corrected')
+            rows = list(export(destination))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['outcome'], 'corrected')
+            self.assertNotIn(ident, str(rows))
+            self.assertNotIn('Tilleul', str(rows))
+            self.assertNotIn('module.py', str(rows))
 
     def test_architecture_and_literal_search_use_observed_python_results(self):
         (self.root/'orchestrator.py').write_text('import planner\ndef run(): pass\n', encoding='utf-8')

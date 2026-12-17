@@ -26,7 +26,8 @@ def discover_local(result):
     try:
         for entry in ollama('tags')['models']:
             name = entry.get('name') or entry.get('model')
-            if not isinstance(name, str) or not NAME.fullmatch(name) or name.endswith(':cloud'):
+            if (not isinstance(name, str) or not NAME.fullmatch(name)
+                    or name.lower().endswith((':cloud', '-cloud')) or entry.get('remote_host') or entry.get('remote_model')):
                 continue
             try:
                 info = ollama('show', {'model': name})
@@ -38,11 +39,12 @@ def discover_local(result):
                     efforts = ['low','medium','high'] if name.startswith('gpt-oss') else ['off','on']
                 limits = [v for k, v in (info.get('model_info') or {}).items()
                           if k.endswith('.context_length') and type(v) is int and v > 0]
+                size = entry.get('size')
                 result['local'].append(dict(model=name, efforts=efforts, tools='tools' in caps,
                                             reasoning='thinking' in caps,
                                             vision='vision' in caps, completion='completion' in caps or 'tools' in caps or 'vision' in caps,
                                             context=min(limits, default=None), digest=entry.get('digest'),
-                                            size=entry.get('size') or 0))
+                                            size=size if type(size) is int and size > 0 else 0))
             except (OSError, ValueError, AttributeError, TypeError):
                 result['errors'].append('Capacités inconnues pour '+name)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):

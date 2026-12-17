@@ -66,6 +66,19 @@ for line in sys.stdin:
             manifest.write_text(json.dumps({'name':'@openai/codex','version':'0.165.0-win32-x64'}))
             self.assertNotIn((binary, '0.166.0'), list(npm_candidates(prefix, 'x64')))
 
+    def test_discover_dynamic_ollama_model_excludes_remote_tags(self):
+        tags = {'models':[{'name':'qwen3.5:4b','size':3324173934}, {'name':'x:latest-cloud'},
+                           {'name':'alias','remote_model':'x'}, {'name':'x:cloud'}]}
+        capabilities = {'capabilities':['completion','tools','thinking','vision'],
+                        'model_info':{'qwen.context_length':262144}}
+        with patch.object(models,'ollama',side_effect=[tags,capabilities]) as provider:
+            catalog = models.discover(codex=False)
+        self.assertEqual(provider.call_count, 2)
+        self.assertEqual([x['model'] for x in catalog['local']], ['qwen3.5:4b'])
+        item = catalog['local'][0]
+        self.assertTrue(item['vision'] and item['tools'] and item['reasoning'])
+        self.assertEqual(item['context'], 262144)
+
     def test_quota_and_approval(self):
         with patch.object(models,'read_quota',side_effect=[example(80),example(11),RuntimeError()]):
             choice = models.recommend(self.body,self.catalog)

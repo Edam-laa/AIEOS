@@ -100,6 +100,7 @@ def response_meta(response):
     if not isinstance(msg, dict):
         msg = {}
     return {"done": response.get("done"), "done_reason": response.get("done_reason"),
+            "prompt_eval_count": response.get("prompt_eval_count"),
             "eval_count": response.get("eval_count"),
             "content_chars": len(msg.get("content") or "") if isinstance(msg.get("content"), str) else 0,
             "thinking_chars": len(msg.get("thinking") or "") if isinstance(msg.get("thinking"), str) else 0,
@@ -110,7 +111,7 @@ def assistant_text(model, message):
     text = message.get('content')
     if not isinstance(text, str):
         return ''
-    if model.startswith(('qwen3:', 'nemotron-3-nano:')):
+    if model.startswith(('qwen3:', 'qwen3.5:', 'nemotron-3-nano:')):
         end = re.search(r'^\s*</think>[ \t]*\r?$', text, re.M)
         if end and '```' not in text[:end.start()]:
             text = text[end.end():]
@@ -157,22 +158,28 @@ class LocalProvider:
         payload['stream'] = True
         parts, calls = [], []
         last, visible = {}, ''
+        thinking_observed = False
         updated = time.monotonic()
         size = 0
         stopped = Event()
 
         def register(close):
             def stop():
-                close()
                 stopped.set()
+                try:
+                    close()
+                except OSError:
+                    stopped.clear()
+                    raise
             interrupt(stop if close else None)
 
         def consume(value):
-            nonlocal last, visible, updated, size
+            nonlocal last, visible, updated, size, thinking_observed
             if not isinstance(value, dict) or value.get('error'):
                 raise OSError('Ollama a interrompu le flux.')
             last = value
             message = value.get('message') or {}
+            thinking_observed |= bool(message.get('thinking'))
             chunk = message.get('content') or ''
             if isinstance(chunk, str):
                 size += len(chunk)
@@ -200,7 +207,8 @@ class LocalProvider:
             last = {**last, 'done':False, 'done_reason':'stream_error'}
         if stopped.is_set() and last.get('done') is not True:
             last = {**last, 'done':False, 'done_reason':'cancelled'}
-        return {**last, 'message': {'content':''.join(parts), 'tool_calls':calls}}
+        return {**last, 'thinking_observed':thinking_observed,
+                'message': {'content':''.join(parts), 'tool_calls':calls}}
 
     def chat(self, messages, tools, *, predict=None):
         payload = self.payload(messages, tools, predict)

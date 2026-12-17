@@ -113,7 +113,7 @@ def command(body, catalog=None):
 
 class Server(ThreadingHTTPServer):
     daemon_threads=True
-    def __init__(self,address,handler,*, db=DATABASE, work_root=ROOT, local_context=4096,
+    def __init__(self,address,handler,*, db=DATABASE, work_root=ROOT, local_context=None,
                  discovery=models.discover, orchestrator_options=None):
         if address[0] != '127.0.0.1':
             raise ValueError('AIEOS doit écouter sur 127.0.0.1.')
@@ -332,7 +332,7 @@ class Tests(unittest.TestCase):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('command',nargs='?',default='serve',choices=['serve','self-test']);p.add_argument('--port',type=int,default=8765);p.add_argument('--no-browser',action='store_true')
-    p.add_argument('--local-context', type=int, default=4096, choices=(4096,8192,16384))
+    p.add_argument('--local-context', type=int, choices=(4096,8192,16384), help='Fenêtre fixe (par défaut, adaptative)')
     a=p.parse_args()
     if a.command=='self-test':return 0 if unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests)).wasSuccessful() else 1
     server=Server(('127.0.0.1',a.port),Handler,local_context=a.local_context);url='http://'+server.host;print('AIEOS : '+url+' — Ctrl+C pour fermer (après la mission active).',flush=True)
