@@ -21,7 +21,9 @@ import aieos_dashboard as core
 import aieos_models as models
 from aieos_attachments import IMAGES, PRIVATE_DIRS, extract, read_uploads
 from aieos_conversations import Conversations, DATABASE
-from aieos_orchestrator import Orchestrator, intent_for, recommend, scope_limits, token_estimate
+from aieos_local_agent import LocalProvider, assistant_text, response_meta
+from aieos_memory import ProjectMemory, synthesis_messages
+from aieos_orchestrator import Orchestrator, find_model, intent_for, recommend, scope_limits, token_estimate
 from aieos_timeline import timeline
 
 ROOT=Path(__file__).resolve().parent
@@ -125,6 +127,7 @@ class Server(ThreadingHTTPServer):
         self.project_lock = threading.Lock()
         self.work_root = Path(work_root)
         self.sessions = Conversations(db)
+        self.memory = ProjectMemory(self.sessions)
         self.orchestrator = Orchestrator(self.sessions, root=work_root, catalog=self.models,
                                          local_context=local_context, **(orchestrator_options or {}))
         self.state = State(self.orchestrator.execution_lock)
@@ -153,6 +156,46 @@ class Server(ThreadingHTTPServer):
     def server_close(self):
         super().server_close()
         self.orchestrator.stop()
+
+    def recall(self, body):
+        project = body['project']
+        root = project_root(project)
+        query = body.get('query','')
+        rows = self.memory.find(project, root, query, limit=4 if query else 40,
+                                offset=max(0, int(body.get('offset',0))))
+        result = {'rows':rows, 'answer':None, 'local_calls':0, 'cloud_calls':0}
+        if not query or not rows or body.get('synthesize') is not True:
+            return result
+        catalog = self.models(codex=False)
+        model = find_model(catalog,'local',body.get('model') or None,body.get('effort') or None)
+        if model is None:
+            raise ValueError('Aucun modèle Ollama local disponible.')
+        messages = synthesis_messages(query,rows)
+        budget = sum(token_estimate(m['content']) for m in messages)
+        context = min(4096,model.get('context') or 4096)
+        if budget + 640 > context:
+            raise ValueError('Le contexte de mémoire dépasse la fenêtre du modèle sélectionné.')
+        effort = body.get('effort') or ('off' if 'off' in model['efforts'] else None)
+        provider = LocalProvider(model['model'],effort,num_ctx=context,verified=True)
+        with self.orchestrator.execution_lock:
+            reply = provider.stream_chat(messages,[],predict=480,on_delta=lambda _:None)
+        meta = response_meta(reply)
+        answer = assistant_text(model['model'],reply.get('message') or {})
+        cited = {int(value) for value in re.findall(r'\[(\d{1,18})\]',answer)}
+        result.update(local_calls=1, model=model['model'], input_tokens=reply.get('prompt_eval_count'),
+                      output_tokens=reply.get('eval_count'), estimated_prompt_tokens=budget)
+        current = self.memory.find(project,root,query,limit=4)
+        if {row['id'] for row in current} != {row['id'] for row in rows}:
+            result.update(rows=current, warning='Les souvenirs ont changé pendant la synthèse. Relancez la recherche.')
+        elif not reply.get('done') or meta['done_reason'] not in ('stop',None) or meta['tool_calls'] or not answer:
+            result['warning'] = 'Synthèse locale incomplète. Consultez les sources.'
+            result['partial'] = answer
+        elif not cited or cited - {row['id'] for row in rows}:
+            result['warning'] = 'La synthèse ne cite pas uniquement des souvenirs disponibles. À vérifier.'
+            result['partial'] = answer
+        else:
+            result['answer'] = answer
+        return result
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -266,6 +309,15 @@ class Handler(BaseHTTPRequestHandler):
                 if b.get('confirmed') is not True:
                     raise ValueError('Confirmez la suppression de la conversation.')
                 self.server.sessions.delete(b['id'])
+                d={'deleted':True}
+            elif self.path=='/api/memory':
+                d=self.server.recall(b)
+            elif self.path=='/api/memory/save':
+                d={'id':self.server.memory.save(b['project'],project_root(b['project']),b)}
+            elif self.path=='/api/memory/delete':
+                if b.get('confirmed') is not True:
+                    raise ValueError('Confirmez la suppression du souvenir.')
+                self.server.memory.delete(b['project'],project_root(b['project']),b['id'])
                 d={'deleted':True}
             elif self.path=='/api/turn':
                 d={'id': self.server.orchestrator.submit(b['conversation'], b)}

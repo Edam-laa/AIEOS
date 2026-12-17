@@ -1,5 +1,37 @@
 # Checkpoint technique AIEOS
 
+## V1.1 — Mémoire de projet et acceptation locale — 17 décembre 2026
+
+Base `ea9366423012c70cb38e45ae52a238caf33016ec`. **GO pour l’usage quotidien local supervisé.** La validation de bout en bout du développement Codex sous MXC et le pilote cloud restent en attente d’autorisations distinctes.
+
+### Architecture et confidentialité
+
+L’historique immédiat reste dans les conversations. Les checkpoints restent dans LangGraph. Les souvenirs épisodiques (missions et résultats), sémantiques (connaissances et décisions) et procéduraux (méthodes) partagent une table dans SQLite. Chaque note est validée manuellement, avec source, date d’enregistrement et statut de preuve. Les réponses du modèle ne deviennent pas automatiquement des souvenirs.
+
+L’isolation repose sur le projet enregistré et son chemin canonique. Une conversation source appartenant à un autre projet est rejetée. FTS5/BM25 recherche les versions actives. Remplacement, suppression et mise à jour de l’index sont transactionnels. Une synthèse en vol est écartée si les résultats changent avant son retour. Les signatures de secrets reconnues sont refusées à l’entrée. Le filtre ne peut pas identifier tout secret arbitraire. Les sources et la synthèse Ollama facultative restent dans le panneau mémoire, hors de l’historique envoyé aux moteurs. Un transfert choisi par l’utilisateur passe par le texte visible et l’autorisation Codex existante.
+
+### Comparaison sur corpus indépendant
+
+Douze requêtes, deux projets et quatre conversations fictives. Le témoin expose les notes déjà visibles dans la conversation active, sans recherche interconversation. La précision divise les résultats pertinents par quatre. Le rappel, la précision et le MRR portent sur les neuf questions annotées qui ont une réponse. L’exactitude extractive mesure si les premiers résultats correspondent à l’oracle, ou si la recherche s’abstient lorsque la réponse manque.
+
+| Mode | Recall@4 | Precision@4 | MRR | Exactitude extractive | Latence médiane | Contexte estimé par requête |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mémoire active seule | 22,2 % | 5,6 % | 0,222 | 2/12 | 15,26 ms | 293 tokens |
+| SQLite FTS5/BM25 | 77,8 % | 22,2 % | 0,778 | 10/12 | 15,88 ms | 181 tokens |
+| Hybride et RRF | — | — | — | — | — | — |
+
+Aucune fuite interprojet ni décision remplacée dans les résultats FTS5. Les deux échecs viennent de reformulations française et anglaise sans vocabulaire commun. Le benchmark de retrieval ne fait aucun appel modèle, donc zéro token effectivement injecté. Sur un contrôle séparé avec un souvenir fictif, Nemotron a cité la bonne source et répondu « 15 jours ». Un appel local, 213 tokens d’entrée, 24 de sortie et 1,562 s. La même question dans un projet vide a fait zéro appel.
+
+SQLite 3.49.1 fournit FTS5. Le catalogue Ollama ne déclare aucun modèle d’embeddings parmi les quatre modèles locaux. NumPy, FAISS et Sentence Transformers sont absents de la venv. Pour une future comparaison CPU, le candidat MIT `intfloat/multilingual-e5-small` utilise des vecteurs de dimension 384 et son fichier de poids pèse 471 Mo. L’exécution avec Sentence Transformers implique notamment PyTorch et Transformers. Une recherche cosinus exacte via NumPy ou FAISS IndexFlatIP donnerait un témoin exhaustif à comparer avant toute indexation approximative. RRF devient mesurable avec deux classements réellement disponibles. Aucun téléchargement ou ajout de dépendance pour cette version. [Poids E5](https://huggingface.co/intfloat/multilingual-e5-small/blob/main/model.safetensors) · [Comparaison des index FAISS](https://github.com/facebookresearch/faiss/wiki/Faiss-indexes)
+
+### Preuves d’acceptation et étapes cloud
+
+- Migration testée sur une copie SQLite créée depuis la base réelle ouverte en lecture seule. Les lignes et le schéma précédents sont conservés. Les vérifications d’intégrité et de clés étrangères passent. La base de production n’a pas été migrée pendant les essais.
+- Navigateur intégré sur deux projets fictifs. Ajout, recherche, synthèse citée, conservation après rechargement, remplacement et absence du résultat dans le second projet vérifiés. La suppression et le refus des secrets ont également été testés hors ligne.
+- La suite hors ligne passe 184 tests en 84,351 s, dont les 180 existants. Les quatre nouveaux tests couvrent le cloisonnement et les versions, les secrets et la provenance, la migration et la synthèse isolée. La syntaxe JavaScript et la comparaison simulée du pilote ont été vérifiées séparément.
+- Prévol MXC réel sans tour cloud. Droits internes et refus externes confirmés, deux tests rouges sur le défaut connu et verts sur la référence, originaux intacts et connexion ChatGPT confirmée. À 10:23 UTC, les fenêtres affichaient 79 % et 20 % restants, avec une hypothèse manuelle de 1 % admissible et une réserve de 10 %. Ce relevé ne mesure aucune consommation. Refaire le prévol avant l’unique tour MXC autorisé, en partant des empreintes annoncées.
+- Pilote apparié préparé sur quatre cas du corpus existant. Explication technique, recherche de code, analyse de document et délégation complexe. Modèle et effort Codex identiques dans les deux bras sur les cas comparables. Plafond d’un tour cloud par cas et par bras. La comparaison cloud et l’ouverture de la session native issue de l’essai MXC restent à exécuter après autorisation. Pour imposer MXC au seul essai sans changer la configuration, réutiliser `aieos_coding.run` avec `mode_reader=lambda: 'mxc'`, `scoped=True`, les empreintes du prévol et les instructions approuvées. Garder le consentement aux lectures élargies désactivé.
+
 ## Mise en service supervisée — 17 décembre 2026
 
 Base publiée `b3437b9bf7a08af3d1c2488c2a09a8c7efa3e74e`. **GO pour le travail local supervisé et la revue manuelle des candidats. NO-GO pour déclarer le développement cloud MXC validé de bout en bout.** Les mesures de cette section proviennent de données fictives, sauf le diagnostic des bases et les métadonnées du compte.

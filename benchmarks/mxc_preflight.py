@@ -1,5 +1,6 @@
 """Exercise the real MXC sandbox and account metadata without starting a turn."""
 import argparse
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -45,6 +46,8 @@ def main():
         flags = scoped_windows_flags("mxc", stage, write=True)
         scope = scoped_preflight(exe, stage, edits[0], subprocess.run, flags)
         result = {"prompt":CASES["correction"][0], "edit":edits, "tests":tests,
+                  "source_sha256":{name:sha256(raw).hexdigest() for name,raw in expected.items()},
+                  "future_turn_limit":1,
                   "backend":"mxc", "scope":scope, "cloud_turns":0, "account_checked":False}
         if scope["status"] == "passed":
             probe = (

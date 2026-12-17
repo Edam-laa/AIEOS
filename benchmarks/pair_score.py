@@ -97,14 +97,33 @@ def read_results(path):
     return [rows[key] for key in CASES]
 
 
-def compare_final(aieos, codex):
-    schema = final_manifest()
+def pilot_manifest():
+    result = final_manifest()
+    chosen = {'explication','recherche','document','delegation'}
+    result['suite'] = 'aieos-paired-pilot-v1'
+    result['cases'] = [row for row in result['cases'] if row['id'] in chosen]
+    template = result['result_template']
+    template.update(suite=result['suite'], passes={'pilot':{
+        name:row for name,row in template['passes']['warm'].items() if name in chosen}})
+    result['protocol'] = [
+        'Jouer les quatre épreuves une fois par moteur, sur copies identiques des fixtures existantes.',
+        'Utiliser le même modèle Codex et le même effort pour les cas comparables. '
+        'Maximum un tour cloud par épreuve et par bras. Relever avant/après les quotas observables.',
+        'Consigner le temps, les appels, les tokens observés et le verdict avec sa preuve. '
+        'Le pilote constitue un passage ordinaire, sans série distincte de chargement à froid.',
+    ]
+    return result
+
+
+def compare_final(aieos, codex, *, pilot=False):
+    schema = pilot_manifest() if pilot else final_manifest()
     names = [case["id"] for case in schema["cases"]]
+    passes = tuple(schema['result_template']['passes'])
     for engine in (aieos, codex):
-        if engine.get("suite") != schema["suite"] or set(engine.get("passes", {})) != {"cold","warm"}:
-            raise ValueError("Both engines need cold and warm passes of the final suite")
+        if engine.get("suite") != schema["suite"] or set(engine.get("passes", {})) != set(passes):
+            raise ValueError("Both engines need the same suite and passes")
     output = {}
-    for phase in ("cold", "warm"):
+    for phase in passes:
         paired = []
         for engine in (aieos, codex):
             rows = engine["passes"][phase]
@@ -121,6 +140,8 @@ def compare_final(aieos, codex):
                         raise ValueError("Invalid measured value: " + key)
                     if key == "offload_percent" and value > 100:
                         raise ValueError("Invalid offload percentage")
+                if pilot and row["cloud_turns"] is not None and row["cloud_turns"] > 1:
+                    raise ValueError("Pilot limit is one cloud turn per case and engine")
             paired.append([rows[name] for name in names])
         left, right = paired
         result = {"aieos":summary(left), "codex":summary(right),
@@ -144,8 +165,11 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--compare",nargs=2,metavar=("AIEOS_JSON","CODEX_JSON"))
     cli.add_argument("--final",action="store_true",help="Use the final cold/warm benchmark")
+    cli.add_argument("--pilot",action="store_true",help="Use the four-case pilot from the final corpus")
     cli.add_argument("--fixtures",type=Path,help="Create the final synthetic fixtures in a new directory")
     args = cli.parse_args()
+    if args.pilot and (args.final or args.fixtures):
+        cli.error("--pilot reuses existing fixtures and cannot be combined with --final")
     if args.fixtures:
         if not args.final or args.compare:
             cli.error("--fixtures requires --final without --compare")
@@ -155,8 +179,11 @@ def main():
         for name, content in final_manifest()["files"].items():
             (args.fixtures/name).write_text(content,encoding="utf-8",newline="\n")
         (args.fixtures/"panel.png").write_bytes(image)
-    if args.final and args.compare:
-        result = compare_final(*(json.loads(Path(path).read_text(encoding="utf-8-sig")) for path in args.compare))
+    if (args.final or args.pilot) and args.compare:
+        result = compare_final(*(json.loads(Path(path).read_text(encoding="utf-8-sig")) for path in args.compare),
+                               pilot=args.pilot)
+    elif args.pilot:
+        result = pilot_manifest()
     elif args.final:
         result = final_manifest()
     elif not args.compare:

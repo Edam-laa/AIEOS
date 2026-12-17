@@ -1178,6 +1178,128 @@ function projectDialog() {
   controls[0].focus();
 }
 
+async function projectMemory() {
+  const name = state.project;
+  const conversation = state.current?.project === name ? state.current.id : null;
+  openDialog("Mémoire · " + name);
+  const fields = el("div", "", "dialog-list");
+  const actions = el("div", "", "dialog-actions");
+  const results = el("div", "", "dialog-list");
+  const notice = el("p", "", "muted");
+  notice.setAttribute("aria-live", "polite");
+  content.append(fields, actions, notice, results);
+  const field = (text, control) => {
+    const label = el("label", text, "field");
+    label.append(control);
+    fields.append(label);
+    return control;
+  };
+  const query = field("Rechercher", el("input"));
+  query.maxLength = 400;
+  const call = (path, payload) => api("/api/memory" + path, {project:name, ...payload});
+  const labels = {
+    episodic:"Mission ou résultat", semantic:"Connaissance ou décision", procedural:"Méthode",
+    user_claim:"Déclaration utilisateur", hypothesis:"Hypothèse", verified:"Résultat vérifié"
+  };
+  async function load(synthesize = false, offset = 0) {
+    actions.querySelectorAll("button").forEach(control => control.disabled = true);
+    notice.textContent = synthesize ? "Synthèse Ollama en cours…" : "";
+    try {
+      const options = $("mode").value === "local" ? {model:$("model").value, effort:$("effort").value} : {};
+      const data = await call("", {query:query.value.trim(), synthesize, offset, ...options});
+      results.replaceChildren();
+      notice.textContent = data.warning || (data.local_calls ? "Synthèse locale à vérifier avec les sources." : "");
+      if (data.local_calls) {
+        const counts = [data.input_tokens, data.output_tokens];
+        results.append(el("p", pairs([data.model,
+          counts.every(Number.isInteger) ? `${counts[0]} tokens en entrée, ${counts[1]} en sortie` : "Tokens non observés"]), "muted"));
+      }
+      if (data.answer || data.partial) results.append(el("pre", data.answer || data.partial));
+      if (!data.rows.length) results.append(el("p", "Aucun souvenir trouvé.", "muted"));
+      for (const row of data.rows) {
+        const detail = el("details");
+        detail.append(el("summary", `[${row.id}] ${row.topic} · ${labels[row.evidence]}${row.replaced ? " · Remplacé" : ""}`),
+                      el("p", row.body),
+                      el("p", [labels[row.category], row.source, row.created, row.conversation].filter(Boolean).join(" · "), "muted"));
+        detail.append(copyButton("Copier le souvenir", `[${row.id}] ${row.topic} · ${labels[row.evidence]}${row.replaced ? " · Remplacé" : ""}\n${row.body}\nSource : ${row.source} · ${row.created}`));
+        if (!row.replaced) detail.append(button("Remplacer", () => edit(row)));
+        detail.append(button("Supprimer", async () => {
+          if (!window.confirm("Supprimer ce souvenir de la mémoire du projet ?")) return;
+          try {
+            await call("/delete", {id:row.id,confirmed:true});
+            await load();
+          } catch (error) { dialogError(error); }
+        }));
+        results.append(detail);
+      }
+      if (!query.value.trim() && offset) results.append(button("Page précédente", () => load(false,offset - 40)));
+      if (!query.value.trim() && data.rows.length === 40) results.append(button("Page suivante", () => load(false,offset + 40)));
+    } catch (error) {
+      notice.textContent = error.message;
+    } finally {
+      actions.querySelectorAll("button").forEach(control => control.disabled = false);
+    }
+  }
+  function search() {
+    fields.replaceChildren(query.parentElement);
+    actions.replaceChildren(button("Rechercher", () => load()),
+                            button("Synthétiser avec Ollama", () => {
+                              if (query.value.trim()) load(true);
+                              else notice.textContent = "Saisissez d’abord une question.";
+                            }), button("Ajouter un souvenir", () => edit()));
+    return load();
+  }
+  function edit(row) {
+    const queryLabel = query.parentElement;
+    fields.replaceChildren(queryLabel);
+    const editor = el("div", "", "dialog-list");
+    fields.append(editor);
+    function input(label, control) {
+      field(label, control);
+      editor.append(control.parentElement);
+      return control;
+    }
+    const topic = input("Sujet", el("input"));
+    topic.maxLength = 80;
+    topic.value = row?.topic || "";
+    topic.readOnly = Boolean(row);
+    const body = input("Souvenir à valider", el("textarea"));
+    body.maxLength = 600;
+    body.value = row?.body || "";
+    const source = input("Référence de la source", el("input"));
+    source.maxLength = 180;
+    source.value = row?.source || "";
+    function select(label, keys, value) {
+      const control = input(label, el("select"));
+      control.replaceChildren(...keys.map(key => new Option(labels[key],key)));
+      control.value = value;
+      return control;
+    }
+    const category = select("Catégorie", ["episodic","semantic","procedural"],row?.category || "semantic");
+    const evidence = select("Niveau de preuve", ["user_claim","hypothesis","verified"],row?.evidence || "user_claim");
+    results.replaceChildren();
+    notice.textContent = "Enregistrez uniquement ce que vous avez relu et approuvé.";
+    const save = button(row ? "Valider le remplacement" : "Valider le souvenir", async () => {
+      save.disabled = true;
+      try {
+        await call("/save",{topic:topic.value, body:body.value, source:source.value, category:category.value,
+                            evidence:evidence.value, conversation:row?.conversation || conversation,
+                            replace:row?.id, confirmed:true});
+        query.value = "";
+        await search();
+      } catch (error) {
+        notice.textContent = error.message;
+      } finally { save.disabled = false; }
+    }, "primary-button");
+    actions.replaceChildren(save, button("Annuler", search));
+    body.focus();
+  }
+  query.addEventListener("keydown", event => {
+    if (event.key === "Enter" && actions.firstChild?.textContent === "Rechercher") load();
+  });
+  await search();
+}
+
 async function missionHistory() {
   openDialog("Rapports de missions");
   const rows = await api("/api/history");
@@ -1288,6 +1410,7 @@ $("close-dialog").addEventListener("click", () => dialog.close());
 dialog.addEventListener("close", releasePreview);
 $("history").addEventListener("click", () => missionHistory().catch(dialogError));
 $("capabilities").addEventListener("click", () => capabilities().catch(dialogError));
+$("project-memory").addEventListener("click", () => projectMemory().catch(dialogError));
 $("mode").addEventListener("change", () => {
   if ($("mode").value !== "codex") {
     state.resumeFrom = null;

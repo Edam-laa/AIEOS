@@ -48,6 +48,17 @@ La lecture directe et le comptage CSV fonctionnent aussi sans Ollama. En cas de 
 - Les missions Codex présentent une estimation manuelle et une réserve, distinctes des mesures observées. Le mode développement utilise un profil Windows limité à la copie de travail et au runtime Python. Si le contrôle de lecture échoue, le développement s’arrête avant l’inférence. Avec le backend Windows `unelevated`, l’analyse en lecture passe par Codex App Server sans environnement d’exécution, avec les sources autorisées directement dans la demande.
 - L’inventaire liste les Skills, MCP et sous-agents configurés. Le parcours AIEOS exécute les adaptateurs internes. L’activation de capacités Codex supplémentaires se fait depuis l’application native.
 
+### Mémoire du projet
+
+Ouvrez **Mémoire du projet** dans la barre latérale. Ajoutez une note que vous avez relue, indiquez sa source et choisissez son statut de preuve. Une affirmation utilisateur, une hypothèse et un résultat vérifié restent distincts. Le statut « Résultat vérifié » correspond à votre validation. La référence peut préciser la date de la source. Si une conversation du projet est ouverte, elle est liée à la note.
+
+- **Rechercher** interroge SQLite FTS5 sans modèle. Laissez la recherche vide pour consulter les notes actives et les versions remplacées.
+- **Remplacer** conserve la version précédente dans la liste et l’écarte de la recherche. **Supprimer** retire la version sélectionnée. Une suppression ne réactive pas une version antérieure.
+- **Synthétiser avec Ollama** envoie explicitement la question et jusqu’à quatre souvenirs actifs au modèle local. Vérifiez la synthèse et ses références. Cette action reste indépendante de la conversation et de l’historique transmis aux moteurs.
+- Pour transmettre délibérément un souvenir à Codex, copiez-le puis collez-le dans la demande. Relisez le texte et la source dans l’écran d’autorisation Codex. Les notes ne sont jamais recherchées automatiquement pour un tour cloud.
+
+La mémoire est sauvegardée avec la base des conversations. FTS5 travaille sur les mots du texte. Les synonymes et traductions sans mot commun peuvent ne renvoyer aucun résultat. Le filtre refuse les secrets reconnaissables. Gardez les identifiants et autres informations confidentielles hors des notes. La suppression dans la base active ne retire pas les copies déjà sauvegardées.
+
 ### Sauvegarde et restauration
 
 1. Fermez AIEOS et attendez la fin des missions. Fermez aussi les commandes AIEOS en cours. La copie à froid évite de mélanger fichiers et transactions de deux instants.
@@ -57,7 +68,7 @@ La lecture directe et le comptage CSV fonctionnent aussi sans Ollama. En cas de 
 ## Vérifier hors ligne
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v test_aieos test_v02 test_aieos_models test_aieos_receipts aieos_graph aieos_local_agent aieos_mission aieos_codex aieos_coding aieos_planner aieos_dashboard aieos_web test_aieos_conversations
+.\.venv\Scripts\python.exe -m unittest -v test_aieos test_v02 test_aieos_models test_aieos_receipts aieos_graph aieos_local_agent aieos_mission aieos_codex aieos_coding aieos_planner aieos_dashboard aieos_web test_aieos_conversations test_aieos_memory
 ```
 
 Les intégrations de test utilisent des fournisseurs simulés. Les outils CLI existants restent disponibles, dont `aieos.py doctor`, `aieos.py benchmark-warm` et `aieos.py quota`. La commande de quota seule interroge les métadonnées du compte Codex sans demander de tour de modèle.
@@ -68,10 +79,12 @@ Les intégrations de test utilisent des fournisseurs simulés. Les outils CLI ex
 .\.venv\Scripts\python.exe -B benchmarks/agents.py --engine aieos --model auto --case conversation --case recherche --case exploration --case session_initiale --case reprise --case vision --case correction
 .\.venv\Scripts\python.exe -B benchmarks/mxc_preflight.py --account
 .\.venv\Scripts\python.exe -B benchmarks/pair_score.py --final --fixtures coding_jobs/pair-fixtures
+.\.venv\Scripts\python.exe -B benchmarks/memory_score.py
+.\.venv\Scripts\python.exe -B benchmarks/pair_score.py --pilot
 ```
 
-Le prévol MXC teste les droits et les oracles de correction dans une copie temporaire. L’option `--account` lit seulement l’état d’authentification et les métadonnées de quota. Pour un futur tour Codex, reprendre ce prévol juste avant l’autorisation, ouvrir les mêmes fichiers et tests dans une nouvelle copie de la fixture et demander la correction indiquée par le prévol. Examiner le diff et le reçu avant d’appliquer manuellement le changement à un projet.
+Le prévol MXC teste les droits et les oracles de correction dans une copie temporaire. L’option `--account` lit seulement l’état d’authentification et les métadonnées de quota. Pour un futur tour Codex, reprendre ce prévol, vérifier les empreintes des deux fichiers de la fixture et soumettre le prompt annoncé après autorisation. Utiliser le Coding Executor en MXC strict avec `pricing.py` seul modifiable et `test_pricing.py` comme test indépendant. Laisser le repli de lecture élargie désactivé. Préserver reçu, diff, empreintes et identifiant de session. Examiner le candidat et ouvrir sa session native depuis l’identifiant observé.
 
-Le dernier programme produit le manifeste de 13 cas et crée les fichiers synthétiques, capture PNG comprise, dans un dossier neuf. Après autorisation des essais cloud, utiliser des copies identiques des fixtures pour les deux parcours et remplir le modèle JSON du manifeste. Comparer avec `benchmarks/pair_score.py --final --compare aieos.json codex.json`. Le comparateur calcule l’écart de tours observé par passage et conserve les quotas et métriques manquantes tels quels.
+Le manifeste final couvre 13 cas et génère les fichiers synthétiques, capture PNG comprise. Le pilote sélectionne quatre cas de ce corpus et réutilise les mêmes fixtures. Après autorisation distincte, utiliser le même modèle et effort Codex sur des copies identiques et plafonner chaque épreuve à un tour cloud par bras. Remplir le modèle JSON, puis utiliser `benchmarks/pair_score.py --pilot --compare aieos.json codex.json`. Pour la série complète avec mesures à froid et à chaud, utiliser `--final --compare`. Les quotas et tokens absents restent inconnus.
 
 Le [checkpoint technique](CHECKPOINT.md) documente l’état du projet et les preuves à reprendre lors de la revue.
