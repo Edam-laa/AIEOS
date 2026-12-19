@@ -726,6 +726,70 @@ class ConversationsTest(unittest.TestCase):
             self.assertFalse(self.calls)
             self.assertFalse(self.cloud_calls)
 
+    def test_functional_architecture_uses_one_evidence_selection_and_fails_closed(self):
+        (self.root/'orchestrator.py').write_text(
+            'def local(execute):\n    graph = build_graph(local_runner=execute)\n'
+            '    state = graph.invoke({"local_requested": True})\n    return state.get("local_result")\n'
+            + '# Large irrelevant block\n' * 1200, encoding='utf-8')
+        (self.root/'graph.py').write_text(
+            'def other_node(state, local_runner):\n    return local_update(state, local_runner)\n'
+            'def local_update(state, runner):\n    result = runner(state)\n    return {"local_result": result}\n', encoding='utf-8')
+        (self.root/'helper.py').write_text('def helper():\n    return setup()\n', encoding='utf-8')
+        invalid = '{"details":[],"answer":"invented.py"}'
+        responses = iter(['{"details":[]}', invalid, invalid])
+        calls = []
+
+        class Selector:
+            def chat(self, messages, tools, *, predict):
+                calls.append((messages, predict))
+                return {'done':True, 'done_reason':'stop', 'message':{'content':next(responses)}}
+
+        with self.running():
+            self.server.orchestrator.provider = lambda *a, **k: Selector()
+            conv = self.conversation()
+            prompt = ('Explique la collaboration entre orchestrator.py et graph.py. '
+                      'Reste en lecture seule, sans appel cloud.')
+            self.turn(conv, prompt)
+            result = self.wait_for(conv, 'completed')['result']
+            self.assertTrue(result['quality']['architecture_evidence_only'])
+            self.assertIn('`orchestrator.py:3`', result['answer'])
+            self.assertIn('`graph.py:5`', result['answer'])
+            self.assertIn('`local_requested=True`', result['answer'])
+            self.assertEqual([m['phase'] for m in result['metrics']], ['evidence'])
+            self.assertEqual(calls[0][1], 192)
+            self.assertNotIn('Large irrelevant block', str(calls[0][0]))
+            self.turn(conv, prompt)
+            verified = self.wait_for(conv, 'completed')['result']
+            self.assertFalse(verified['quality']['architecture_selection_valid'])
+            self.assertEqual(verified['answer'], result['answer'])
+            self.turn(conv, prompt.replace('et graph.py', 'et graph.py et helper.py'))
+            rejected = self.wait_for(conv, 'needs_review')['result']
+            self.assertIsNone(rejected.get('answer'))
+            self.assertIn('`local_result`', rejected['local_evidence']['Architecture'])
+            self.assertNotIn('invented.py', str(rejected))
+            self.assertFalse(rejected['escalation_available'])
+            self.assertEqual(len(calls), 3)
+            self.assertFalse(self.cloud_calls)
+
+    def test_truncation_recovery_is_bounded_per_call_and_per_turn(self):
+        from aieos_orchestrator import IncompleteLocal, LocalContext, MAX_LOCAL_PROMPT_TOKENS
+        budgets = []
+
+        class Truncated:
+            def chat(self, messages, tools, *, predict):
+                budgets.append(predict)
+                return {'done':True, 'done_reason':'length', 'message':{'content':'début'}}
+
+        context = LocalContext(self.discovery()['local'][0], 'off', lambda *a, **kw: Truncated(), lambda *a: None, 8192)
+        for phase in ('evidence', 'extraction', 'extraction'):
+            with self.assertRaises(IncompleteLocal):
+                context.call('Analyse', phase=phase)
+        self.assertEqual(budgets, [192, 384, 448, 896, 448])
+        context.input_estimate = MAX_LOCAL_PROMPT_TOKENS
+        with self.assertRaisesRegex(IncompleteLocal, 'Budget cumulé'):
+            context.call('Encore une analyse', phase='evidence')
+        self.assertEqual(len(budgets), 5)
+
     def test_architecture_keeps_verified_structure_if_ollama_cites_unknown_file(self):
         (self.root/'orchestrator.py').write_text('import planner\ndef run(): pass\n', encoding='utf-8')
         (self.root/'planner.py').write_text('def plan(): pass\n', encoding='utf-8')

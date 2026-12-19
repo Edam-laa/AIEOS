@@ -73,9 +73,10 @@ def evidence_text(facts):
 
 def contradictions(answer, sources, facts):
     conflicts = []
-    names = {Path(name).name for name, _, _ in sources}
-    cited = set(re.findall(r'(?<![\w.])[\w.-]+\.py\b', answer))
-    if cited - names:
+    paths = {name.replace('\\', '/') for name, _, _ in sources}
+    cited = {name.replace('\\', '/') for name in re.findall(r'(?<![\w./\\])(?:[\w.-]+[/\\])*[\w.-]+\.py\b', answer)}
+    if any((name.removeprefix('./') not in paths if '/' in name else
+            sum(Path(path).name == name for path in paths) != 1) for name in cited):
         conflicts.append('Références Python hors des sources consultées.')
     plain = answer.replace(chr(96), '').replace('*', '')
     for claim in RETURN_CLAIM.finditer(plain):

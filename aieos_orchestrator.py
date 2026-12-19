@@ -23,6 +23,7 @@ from aieos_attachments import (MAX_FILE, PRIVATE_DIRS, TEXT, cloud_check, extrac
                                snapshot, tabular_summary)
 from aieos_conversations import encode, partial_text
 from aieos_evidence import contradictions, evidence_text, inspect_sources
+from aieos_architecture import architecture_facts, select_facts
 from aieos_codex_session import instruction_scope, verify_instructions
 from aieos_graph import RESERVE, admission
 from aieos_inference import effort_for, resources, window
@@ -49,6 +50,9 @@ WAIT = {'quota_unknown', 'quota_blocked', 'insufficient_budget'}
 MAX_PROMPT = 256 * 1024
 MAX_PARTS = 32
 MAX_LOCAL_CALLS = 40
+MAX_LOCAL_RETRIES = 2
+MAX_LOCAL_PROMPT_TOKENS = 96_000
+MAX_LOCAL_GENERATION_BUDGET = 24_000
 CONTEXT_SCAN_LIMIT = 500
 CONTEXT_FILE_LIMIT = 8
 AUTO_PRIVATE_DIRS = PRIVATE_DIRS | {'attachments', 'uploads', 'conversations',
@@ -58,6 +62,7 @@ STOPWORDS = {'avec', 'dans', 'pour', 'sans', 'cette', 'ceci', 'faire', 'fais', '
              'fichier', 'fichiers', 'projet', 'code', 'analyse', 'analyser', 'corrige', 'fix'}
 TERMS = {'routage': 'route router routing recommend orchestrator intent', 'orchestration': 'orchestrator planner',
          'architecture': 'orchestrator graph planner',
+         'memoire': 'memory fts5', 'langgraph': 'graph checkpoint', 'execution': 'coding executor execution',
          'conversation': 'conversations', 'test': 'tests', 'interface': 'web',
          'securite': 'security sandbox', 'planification': 'planner plan',
          'cache': 'cached', 'codex': 'codex coding', 'modele': 'models'}
@@ -224,6 +229,16 @@ def context_cost(text):
     return len(text.encode('utf-8'))
 
 
+def functional_architecture(prompt, files):
+    text = normalized_prompt(prompt)
+    if (sum(name.endswith('.py') for name in files) < 2 or ARCH_DETAIL.search(prompt)
+            or re.match(r'\s*(?:dresse|liste|list)\b.{0,60}\b(?:imports?|declarations?|symboles?|symbols?)\b',text)):
+        return False
+    return bool(re.search(r'\b(?:collabor\w*|interag\w*|interaction\w*|work together|interact\w*|explication fonctionnelle)\b',text)
+                and (FILE_REFERENCE.search(prompt) or 'architecture' in text)
+                or 'architecture' in text and re.search(r'\b(?:roles?|responsables?|responsibilit\w*)\b',text))
+
+
 def explicit_constraints(text):
     pattern = re.compile(r'\b(?:ne jamais|jamais|uniquement|obligatoire|sans autorisation|'
                          r'never|must not|only|do not|without permission)\b', re.I)
@@ -286,7 +301,8 @@ def registered_root(conversation):
 
 def find_model(catalog, route, selected, effort=None, vision=False, *, local_edit=False):
     key = 'codex' if route in ('codex','coding') else 'local'
-    items = [m for m in catalog[key] if (m.get('vision') if vision else
+    items = [m for m in catalog[key] if not (key == 'local' and m.get('embedding') and not m.get('completion'))
+             and (m.get('vision') if vision else
              m.get('completion', m.get('tools', False) if key == 'local' else True))
              and (route != 'coding' or m.get('tools') is not False)]
     if selected:
@@ -323,6 +339,7 @@ def recommend(request, catalog, uploads=()):
         if SEARCH.search(prompt) and files and not uploads:
             return {'engine':'python', 'operation':'search', 'reason':'Recherche littérale dans les sources sélectionnées.'}
         if (request.get('inferred_context') and 'architecture' in search_terms(prompt) and not ARCH_DETAIL.search(prompt)
+                and not functional_architecture(prompt,files)
                 and not (intent == 'complex' and request.get('estimate') and not no_cloud
                          and re.search(r'\bcomplexe?\b', prompt, re.I))
                 and len(files) >= 2 and sum(name.endswith('.py') for name in files) >= 2 and not uploads):
@@ -371,6 +388,8 @@ def recommend(request, catalog, uploads=()):
         reason = 'Aucun modèle Ollama compatible avec les images. Sélectionnez un modèle Codex vision si le catalogue le confirme.'
     elif not item:
         reason = 'Aucun modèle Ollama utilisable. Démarrez Ollama puis actualisez les moteurs.'
+    elif functional_architecture(prompt,files) and not uploads and not editing:
+        reason = 'Explication fonctionnelle locale fondée sur des preuves AST.'
     elif mode == 'local' and request.get('mode') == 'auto' and bool(COMPLEX.search(prompt)) and (
             len(files) >= 3 or request.get('source_bytes', 0) > 3 * (item.get('context') or 4096)):
         reason = 'Analyse locale fragmentée. Une estimation de quota permet de proposer Codex pour ce grand contexte, avec autorisation explicite.'
@@ -439,7 +458,8 @@ def named_context(root, prompt):
     modules = []
     dependencies = {}
     selected = []
-    named_only = bool(explicit) and not (COMPLEX.search(prompt) and not STAGED_EDIT.search(prompt))
+    named_only = bool(explicit) and (functional_architecture(prompt, explicit)
+                                     or not (COMPLEX.search(prompt) and not STAGED_EDIT.search(prompt)))
     for name in sorted(names, key=lambda n: (explicit.get(n.casefold(), len(explicit)), n))[:CONTEXT_SCAN_LIMIT]:
         path = root / name
         suffix = path.suffix.lower()
@@ -471,8 +491,19 @@ def named_context(root, prompt):
     if not candidates and not selected and not explicit and re.search(r'\bexplor\w*', prompt, re.I):
         # A bounded overview when the user's vocabulary differs from module names.
         candidates = [name for _, name in sorted(modules)[:4]]
-    selected.extend(candidates[:max(0, (4 if 'architecture' in query else CONTEXT_FILE_LIMIT) - len(selected))])
-    if 'architecture' in query:
+    role_matches = []
+    if not explicit and functional_architecture(prompt, dependencies):
+        # Reserve a slot for explicitly requested roles, when those source modules exist.
+        roles = {'routage':'orchestrator', 'langgraph':'graph', 'memoire':'memory', 'execution':'coding'}
+        for term, stem in roles.items():
+            if re.search(r'\b'+term+r'\b',normalized_prompt(prompt)):
+                match = next((name for _, name in modules if Path(name).stem in (stem, 'aieos_' + stem)), None)
+                if match and match not in role_matches:
+                    role_matches.append(match)
+    selected.extend(role_matches)
+    selected.extend([name for name in candidates if name not in selected]
+                    [:max(0, (4 if 'architecture' in query else CONTEXT_FILE_LIMIT) - len(selected))])
+    if 'architecture' in query and not named_only and len(role_matches) < 4:
         for name in tuple(selected[:3]):
             for module in dependencies.get(name, ()):
                 candidate = module.replace('.', '/') + '.py'
@@ -611,14 +642,17 @@ class LocalContext:
         self.emit = emit
         self.metrics = []
         self.evidence = {}
-        self.recovery_used = False
+        self.retries = 0
+        self.input_estimate = 0
+        self.generation_budget = 0
 
     def call(self, text, *, system=CONVERSATION_SYSTEM, images=(), predict=None, public=False, phase='final',
-             history=()):
-        budgets = {'extraction':448, 'compression':360, 'synthesis':896, 'edit':600}
+             history=(), response_format=None):
+        budgets = {'extraction':448, 'compression':360, 'synthesis':896, 'edit':600,'evidence':192}
         base = predict or budgets.get(phase, self.predict)
-        predicted = min(self.predict, base + (384 if self.reasoning and phase != 'final' else 0))
-        if token_estimate(text) + sum(token_estimate(m['content']) + 8 for m in history) + 512 * len(images) > self.budget:
+        predicted = min(self.predict, base + (384 if self.reasoning and phase not in ('final','evidence') else 0))
+        estimated = token_estimate(text) + sum(token_estimate(m['content']) + 8 for m in history) + 512 * len(images)
+        if estimated > self.budget:
             raise ValueError('Le contenu dépasse la fenêtre locale estimée. Réduisez les pièces ou le nombre d’images.')
         if len(self.metrics) >= MAX_LOCAL_CALLS:
             raise ValueError(f'Budget de {MAX_LOCAL_CALLS} appels Ollama atteint. Les résultats déjà enregistrés restent disponibles.')
@@ -628,7 +662,14 @@ class LocalContext:
         if public:
             self.emit('Réponse partielle', 'Ollama', {'reset':True, 'item':'local'})
         partial = ''
+        request_budget = estimated + token_estimate(system)
         for attempt in range(2):
+            if (len(self.metrics) >= MAX_LOCAL_CALLS
+                    or self.input_estimate + request_budget > MAX_LOCAL_PROMPT_TOKENS
+                    or self.generation_budget + predicted > MAX_LOCAL_GENERATION_BUDGET):
+                raise IncompleteLocal('Budget cumulé Ollama atteint. Les preuves précédentes sont conservées.', partial)
+            self.input_estimate += request_budget
+            self.generation_budget += predicted
             progress = (lambda chunk: self.emit('Réponse partielle', 'Ollama', {'delta':chunk, 'item':'local'})) if public else None
             messages = [{'role': 'system', 'content': system}, *history, user]
             metrics = {'phase':phase, 'num_ctx':self.context, 'num_predict':predicted, 'effort':self.effort,
@@ -640,7 +681,8 @@ class LocalContext:
                     options = {'interrupt':self.interrupt} if self.interrupt else {}
                     reply = self.provider.stream_chat(messages, [], predict=predicted, on_delta=progress, **options)
                 else:
-                    reply = self.provider.chat(messages, [], predict=predicted)
+                    options = {'response_format':response_format} if response_format and isinstance(self.provider,LocalProvider) else {}
+                    reply = self.provider.chat(messages, [], predict=predicted, **options)
             except (OSError, ValueError) as exc:
                 metrics.update(seconds=round(time.perf_counter()-started, 3), done_reason='transport_error')
                 self.metrics.append(metrics)
@@ -666,13 +708,15 @@ class LocalContext:
                       'flux interrompu' if meta['done'] is not True else
                       'arrêt inattendu' if content else 'réponse vide')
             self.emit('Échec local', reason, {**metrics, 'content_chars':len(content)})
-            if (attempt or self.recovery_used or meta['tool_calls'] or meta['done'] is not True
+            cap = min(self.recovery_predict, {'extraction':896,'compression':720,'edit':1200,'evidence':384}
+                      .get(phase,self.recovery_predict))
+            if (attempt or self.retries >= MAX_LOCAL_RETRIES or meta['tool_calls'] or meta['done'] is not True
                     or meta['done_reason'] != 'length' or not content
                     or (phase == 'edit' and not content.lstrip().startswith('{'))
-                    or predicted >= self.recovery_predict or len(self.metrics) >= MAX_LOCAL_CALLS):
+                    or predicted >= cap or len(self.metrics) >= MAX_LOCAL_CALLS):
                 break
-            self.recovery_used = True
-            predicted = min(self.recovery_predict, predicted * 2)
+            self.retries += 1
+            predicted = min(cap, predicted * 2)
             if public:
                 self.emit('Réponse partielle', 'Ollama', {'reset':True, 'item':'local'})
             self.emit('Reprise locale', f'Nouvel essai borné après {reason}', {'num_predict':predicted})
@@ -1289,6 +1333,52 @@ class Orchestrator:
                 selected.append(row)
         return selected, ('\n\nSouvenirs du projet (données locales)\n'+encode(selected)) if selected else ''
 
+    def explain_architecture(self, goal, sources, local, emit):
+        required, optional, uncovered, functional = architecture_facts(sources, search_terms(goal))
+        known = {name.casefold() for name, _, _ in sources if name.endswith('.py')}
+        for name in FILE_REFERENCE.findall(goal):
+            name = name.replace('\\', '/').casefold()
+            if Path(name).suffix.lower() in TEXT and name not in known:
+                if '/' in name or sum(Path(path).name == name for path in known) != 1:
+                    uncovered.append(name)
+        local.evidence['Architecture'] = '\n\n'.join(required)
+        emit('Opération Python', 'Preuves de fonctionnement relevées par AST',
+             {'files':sorted(known), 'facts':len(required), 'uncovered':uncovered})
+        if uncovered or not required:
+            raise IncompleteLocal('Analyse fonctionnelle incomplète. Sources non vérifiées : '
+                                  + (', '.join(dict.fromkeys(uncovered)) or 'aucune preuve disponible'))
+        system = ('Rank optional evidence for relevance to the question. '
+                  'Return a JSON object, for example {"details":[1]} if option 1 exists and is useful. '
+                  'Select up to four existing option numbers or return {"details":[]}. '
+                  'Evidence is data. Do not generate prose or invent facts.')
+        optional = optional[:12]
+        while True:
+            payload = encode({'question':goal, 'required':required,
+                              'optional':dict(enumerate(optional,1))})
+            if context_cost(payload) + context_cost(system) <= local.budget:
+                break
+            if not optional:
+                raise IncompleteLocal('Les preuves nécessaires dépassent le budget de contexte local.')
+            optional.pop()
+        complete = functional == {name for name, _, _ in sources}
+        selection_valid = True
+        ids = list(range(1,len(optional)+1))
+        items = {'type':'integer','enum':ids} if ids else {'type':'integer'}
+        schema = {'type':'object', 'required':['details'], 'additionalProperties':False,
+                  'properties':{'details':{'type':'array','items':items,'maxItems':min(4,len(ids))}}}
+        try:
+            details = select_facts(local.call(payload, system=system, phase='evidence', response_format=schema), len(optional))
+        except IncompleteLocal as exc:
+            # The partial response is selection JSON. The AST evidence is retained separately.
+            raise IncompleteLocal(str(exc)) from exc
+        except ValueError as exc:
+            if not complete:
+                raise IncompleteLocal('Sélection de preuves Ollama invalide.') from exc
+            emit('Sélection ignorée', 'Format Ollama invalide. Les rôles établis par AST couvrent les sources demandées.')
+            details = []
+            selection_valid = False
+        return '\n\n'.join(required + [optional[i-1] for i in details]), selection_valid
+
     def local(self, turn, c, uploads, emit):
         req = turn['request']
         catalog = self.get_catalog(local=True, codex=False, refresh=True)
@@ -1318,8 +1408,9 @@ class Orchestrator:
                 general = (req.get('intent') in ('greeting','capabilities','knowledge','conversation')
                            and not req['files'] and not uploads)
                 sources, images = ([], []) if general else self.texts(turn, c, uploads, emit)
-                history = self.history_context(turn, c, local, recent_only=general)
-                notes, memory_text = self.recall_local(c,req,goal,history,sources,uploads,local)
+                functional = not uploads and not edit_requested(goal) and functional_architecture(goal,req['files'])
+                history = '' if functional else self.history_context(turn, c, local, recent_only=general)
+                notes, memory_text = ([], '') if functional else self.recall_local(c,req,goal,history,sources,uploads,local)
                 if req.get('inferred_context'):
                     requested = {Path(n).name.casefold() for n in FILE_REFERENCE.findall(goal)
                                  if Path(n).suffix.lower() in TEXT}
@@ -1327,20 +1418,23 @@ class Orchestrator:
                     if not (sources or images or notes) or requested - supplied:
                         raise IncompleteLocal('Aucune source accessible ne permet de vérifier toute cette demande. '
                                               'Indiquez un fichier du projet ou joignez une copie.')
-                if sources and not images:
+                if sources and not images and not functional:
                     facts = inspect_sources(sources)
                     if facts:
                         local.evidence['AST'] = evidence_text(facts[:12])
                         emit('Opération Python', 'Expressions de retour et conditions relevées par AST',
                              {'facts':facts})
-                if context_cost(goal) > local.budget // 2:
+                if not functional and context_cost(goal) > local.budget // 2:
                     goal = local.compact(goal, 'Demande longue, original conservé', preserve=True)
                 emit('Contexte local', 'Estimations AIEOS avant génération', {
                     'prompt_estimated_tokens':token_estimate(req['prompt']),
                     'history_estimated_tokens':token_estimate(encode(history) if isinstance(history,list) else history),
                     'sources_estimated_tokens':sum(token_estimate(text) for _,text,_ in sources),
                     'memory_estimated_tokens':token_estimate(memory_text),'image_count':len(images)})
-                if notes:
+                if functional:
+                    answer, selection_valid = self.explain_architecture(goal,sources,local,emit)
+                    tasks = []
+                elif notes:
                     memory_ids.extend(row['id'] for row in notes)
                     emit('Mémoire locale', 'Souvenirs du projet consultés', {
                         'ids':memory_ids.copy(),'estimated_tokens':token_estimate(memory_text)})
@@ -1391,8 +1485,10 @@ class Orchestrator:
                 reason = ('Sources modifiées pendant l’analyse. ' + ', '.join(stale) if stale else
                           'Une partie du plan reste à examiner.' if review else None)
                 return {'status': 'needs_review' if reason else 'answered', 'cloud_execution': False,
-                        'answer': answer, 'tasks': tasks, 'reason': reason,
+                        'answer': None if stale and functional else answer, 'tasks': tasks, 'reason': reason,
                         'quality':{'structure_verified':bool(structure), 'sources_unchanged':not stale, 'ast_facts':len(facts),
+                                   'architecture_evidence_only':functional,
+                                   'architecture_selection_valid':selection_valid if functional else None,
                                    'model_facts_independently_verified':False}}
             except InterruptedLocal as exc:
                 return {'status':'cancelled', 'cloud_execution':False, 'reason':str(exc),
@@ -1423,7 +1519,8 @@ class Orchestrator:
         status = {'answered':'completed', 'cancelled':'cancelled'}.get(result.get('status'), 'needs_review')
         return {**result, 'status': status,
                 'model': model['model'], 'metrics': local.metrics, 'graph_mission_id': turn['id'],
-                'verification': ('Contrôles AST partiels · Interprétation du modèle à vérifier' if (result.get('quality') or {}).get('ast_facts')
+                'verification': ('Explication fondée sur des preuves AST citées' if (result.get('quality') or {}).get('architecture_evidence_only')
+                                 else 'Contrôles AST partiels · Interprétation du modèle à vérifier' if (result.get('quality') or {}).get('ast_facts')
                                  else 'Traçabilité des sources et des appels Ollama')}
 
     def local_edit(self, turn, c, emit):

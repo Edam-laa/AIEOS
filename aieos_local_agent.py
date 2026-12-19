@@ -210,8 +210,10 @@ class LocalProvider:
         return {**last, 'thinking_observed':thinking_observed,
                 'message': {'content':''.join(parts), 'tool_calls':calls}}
 
-    def chat(self, messages, tools, *, predict=None):
+    def chat(self, messages, tools, *, predict=None, response_format=None):
         payload = self.payload(messages, tools, predict)
+        if response_format is not None:
+            payload['format'] = response_format
         response = request("/api/chat", payload)
         meta = response_meta(response)
         self.diagnostics.append({"mode": "recovery_mode" if self.recovery_used else "normal", **meta})

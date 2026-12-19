@@ -38,11 +38,7 @@ def excerpts(root, query, limit=SEARCH_RESULTS):
         if not by_path and not (terms & search_terms(source,expand=False)):
             continue
         lines = source.splitlines()
-        candidates = []
-        for i,line in enumerate(lines):
-            hits = len(terms & search_terms(line,expand=False))
-            if hits:
-                candidates.append((hits + 3*(literal in line.casefold()),i))
+        candidates = matching_lines(lines,terms,literal)
         if not candidates or not lines:
             continue
         score, center = max(candidates,key=lambda item:(item[0],-item[1]))
@@ -61,6 +57,15 @@ def excerpts(root, query, limit=SEARCH_RESULTS):
         ranked.append((-(score+2*by_path),name,dict(path=name,line_start=start+1,line_end=end,
                      match_line=center+1,symbol=symbol,excerpt=excerpt,sha256=fingerprint(raw))))
     return [item for _,_,item in sorted(ranked)[:limit]]
+
+
+def matching_lines(lines, terms, literal=''):
+    hits = []
+    for i,line in enumerate(lines):
+        score = len(terms & search_terms(line,expand=False))
+        if score:
+            hits.append((score + 3*bool(literal and literal in line.casefold()),i))
+    return hits
 
 
 def path_terms(name):

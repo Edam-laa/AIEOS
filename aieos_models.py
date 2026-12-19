@@ -34,13 +34,16 @@ def discover_local(result):
                 if info.get('remote_host') or info.get('remote_model'):
                     continue
                 caps = info.get('capabilities') or []
+                embedding_only = 'embedding' in caps and 'completion' not in caps
+                if embedding_only:
+                    caps = ['embedding']
                 efforts = []
                 if 'thinking' in caps:
                     efforts = ['low','medium','high'] if name.startswith('gpt-oss') else ['off','on']
                 limits = [v for k, v in (info.get('model_info') or {}).items()
                           if k.endswith('.context_length') and type(v) is int and v > 0]
                 size = entry.get('size')
-                result['local'].append(dict(model=name, efforts=efforts, tools='tools' in caps,
+                result['local'].append(dict(model=name, efforts=efforts, tools='tools' in caps, embedding='embedding' in caps,
                                             reasoning='thinking' in caps,
                                             vision='vision' in caps, completion='completion' in caps or 'tools' in caps or 'vision' in caps,
                                             context=min(limits, default=None), digest=entry.get('digest'),

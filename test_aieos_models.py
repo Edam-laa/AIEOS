@@ -80,6 +80,22 @@ for line in sys.stdin:
         self.assertTrue(item['vision'] and item['tools'] and item['reasoning'])
         self.assertEqual(item['context'], 262144)
 
+    def test_embedding_model_cannot_route_conversation_or_vision(self):
+        from aieos_orchestrator import find_model
+        name = 'qwen3-embedding:0.6b'
+        with patch.object(models, 'ollama', side_effect=[
+                {'models':[{'name':name}]}, {'capabilities':['embedding','tools','vision']}]):
+            catalog = models.discover(codex=False)
+        model = catalog['local'][0]
+        self.assertTrue(model['embedding'])
+        self.assertFalse(model['completion'] or model['vision'] or model['tools'])
+        for vision in (False, True):
+            self.assertIsNone(find_model(catalog, 'local', None, vision=vision))
+            with self.assertRaises(ValueError):
+                find_model(catalog, 'local', name, vision=vision)
+        with self.assertRaises(ValueError):
+            models.options('local', name, '', catalog)
+
     def test_quota_and_approval(self):
         with patch.object(models,'read_quota',side_effect=[example(80),example(11),RuntimeError()]):
             choice = models.recommend(self.body,self.catalog)
